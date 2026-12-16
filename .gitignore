@@ -1,0 +1,7 @@
+node_modules/
+target/
+build-dir/
+.flatpak-builder/
+*.flatpak
+__pycache__/
+*.log

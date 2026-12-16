@@ -1,0 +1,8 @@
+# AULA S75 Pro (0C45:800A) — USB-C configuration (FF13:0001), screen bulk
+# collection (FF68:0061) and the keyboard/mouse collections on the same
+# product, plus both 2.4 GHz receiver revisions (official 05AC:024F and the
+# SONiX-VID 0C45:FEFE). Grants the hidraw nodes to the interactive user via
+# uaccess (logind seat ACL), so no root access is needed at runtime.
+KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="800a", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="024f", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fefe", TAG+="uaccess"

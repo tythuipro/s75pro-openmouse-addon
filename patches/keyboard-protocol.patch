@@ -1,0 +1,2536 @@
+diff --git a/docs/aula-s75pro-support.md b/docs/aula-s75pro-support.md
+new file mode 100644
+index 0000000..6009932
+--- /dev/null
++++ b/docs/aula-s75pro-support.md
+@@ -0,0 +1,49 @@
++# AULA S75 Pro
++
++The S75 Pro (80-key 75% tri-mode keyboard with 1.14" TFT screen and knob)
++uses the SONiX "04" protocol family — unrelated to the Bytech V3 (HERO 68
++XS), F99 Pro receiver and HFD Hall-effect protocols above.
++
++| Model | Vendor:product | Collection | Status |
++| --- | --- | --- | --- |
++| AULA S75 Pro (USB-C) | `0x0C45:0x800A` | `0xFF13:0x0001` (MI_03, 65-byte feature reports) | Verified on hardware (lighting, settings, clock, keymap, macros (ack-level), per-key colours + F5 read-back) |
++| AULA S75 Pro screen | `0x0C45:0x800A` | `0xFF68:0x0061` (MI_02, 4097-byte output reports) | Statically verified against the official driver; not live-uploaded during verification |
++| AULA S75 Pro (2.4 GHz receiver) | `0x05AC:0x024F`, alt `0x0C45:0xFEFE` | `0xFF60:0x0061` (32-byte reports) | Statically verified (official framing code + community implementations); dongle not present during live USB-C verification |
++
++## Transport
++
++USB-C configuration uses 64-byte bodies in feature reports (ID `0x00`):
++`[0x04, op, b2, status, 0,0,0,0, count:u16le, 0...]`. There is no checksum;
++data blocks end with an `AA 55` trailer. Stored writes follow
++BEGIN (`04 18`) → HEADER (`04 <op> count`) → DATA → END (`04 02`) →
++APPLY (`04 F0`). The official driver sleeps 35 ms (`cmd_delaytime`)
++before each send and before each read-back; replies echo the command with
++status byte 3 (`0x01` OK, `0xFF` NAK — resend once).
++
++Opcodes: `0x13` lighting, `0x17` settings (header b2=1, no apply),
++`0x28` clock, `0x11`/`0x27` keymap base/Fn (576-byte blocks),
++`0x23` per-key colours (576-byte block, mode `0x80` first),
++`0x20` live-light stream, `0x19`+`0x15` macros, `0x72` screen header,
++`0xF5` displayed-colour read-back (multi-packet feature read).
++
++The receiver uses 32-byte frames `[cmd, len, seq, data(28), sum8]` with
++echo matching on cmd/len/seq: `0x05` lighting, `0x07` settings, `0x09`
++macros, `0x0C` clock, `0x10`/`0x12` keymaps, `0x14` per-key, `0x20`
++battery query (percent at reply byte 3).
++
++## Known boundaries
++
++- No read-back commands exist for lighting effect, keymaps, macros or
++  settings (the official driver never reads them). `readStatus()` reports
++  only transport, battery (receiver) and the last lighting state written
++  through the same client instance.
++- Per-key colours always use the 576-byte RGB block. The official USB-mode
++  192-byte 1-byte-mask form was live-tested to zero the read-back, while
++  the 576-byte form stores RGB correctly over USB-C.
++- TFT uploads are USB-only (256-byte header + RGB565 frames, 4096-byte
++  chunks over the `0xFF68` collection). Battery level is receiver-only.
++- Live-light streaming uses the packed 512-byte form (count=8); the
++  official binary also has a 192-byte 1-byte-per-key USB variant. Not
++  visually verified (transient display; F5 snapshots cancel it).
++- There is no dedicated factory-reset opcode; `resetKeyboard()` /
++  `factoryReset()` compose the normal default writes.
+diff --git a/package.json b/package.json
+index ce6f32f..143debd 100644
+--- a/package.json
++++ b/package.json
+@@ -22,6 +22,7 @@
+     "docs/aula-support.md",
+     "docs/aula-f99pro-support.md",
+     "docs/aula-hfd-support.md",
++    "docs/aula-s75pro-support.md",
+     "README.md",
+     "CONTRIBUTING.md"
+   ],
+@@ -114,6 +115,14 @@
+       "types": "./dist/aula/index.d.ts",
+       "import": "./dist/aula/index.js"
+     },
++    "./aula-s75pro": {
++      "types": "./dist/aula-s75pro/index.d.ts",
++      "import": "./dist/aula-s75pro/index.js"
++    },
++    "./drivers/aula-s75pro/hid": {
++      "types": "./dist/drivers/aula-s75pro/hid.d.ts",
++      "import": "./dist/drivers/aula-s75pro/hid.js"
++    },
+     "./holtek": {
+       "types": "./dist/holtek/index.d.ts",
+       "import": "./dist/holtek/index.js"
+diff --git a/src/aula-s75pro/index.test.ts b/src/aula-s75pro/index.test.ts
+new file mode 100644
+index 0000000..acb3705
+--- /dev/null
++++ b/src/aula-s75pro/index.test.ts
+@@ -0,0 +1,280 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import {
++  AULA_S75_PRO_BLOCK_SIZE,
++  AULA_S75_PRO_DONGLE_CMD,
++  AULA_S75_PRO_KEYS,
++  AULA_S75_PRO_OP,
++  aulaS75ProProduct,
++  decodeAulaS75ProKeymapBlock,
++  decodeAulaS75ProLightingPayload,
++  decodeAulaS75ProMacroImage,
++  decodeAulaS75ProPerKeyBlock,
++  decodeAulaS75ProSettingsPayload,
++  decodeS75ProDongleFrame,
++  decodeS75ProReply,
++  encodeAulaS75ProClockPayload,
++  encodeAulaS75ProDataPacket,
++  encodeAulaS75ProDongleBatteryFrame,
++  encodeAulaS75ProDongleClockFrame,
++  encodeAulaS75ProDongleLightingFrame,
++  encodeAulaS75ProDonglePerKeyFrames,
++  encodeAulaS75ProKeyAction,
++  encodeAulaS75ProKeymapBlock,
++  encodeAulaS75ProLightingPayload,
++  encodeAulaS75ProLiveBlock,
++  encodeAulaS75ProMacroImage,
++  encodeAulaS75ProPerKeyBlock,
++  encodeAulaS75ProPerKeyModePayload,
++  encodeAulaS75ProScreenImage,
++  encodeAulaS75ProSettingsPayload,
++  encodeAulaS75ProSideLightPayload,
++  encodeS75ProCommand,
++  encodeS75ProDongleFrame,
++  fragmentS75ProBlock,
++  fragmentS75ProDongleBlock,
++  s75ProDongleChecksum,
++  s75ProDongleMacroPacketCount,
++} from "./index.ts";
++
++function toHex(bytes: ArrayLike<number>): string {
++  return [...bytes].map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
++}
++
++test("S75 Pro product catalog matches official config.xml identities", () => {
++  assert.equal(AULA_S75_PRO_KEYS.length, 80);
++  const usb = aulaS75ProProduct(0x0c45, 0x800a);
++  assert.equal(usb?.transport, "usb");
++  assert.equal(usb?.verified, true);
++  assert.equal(usb?.usagePage, 0xff13);
++  const rx = aulaS75ProProduct(0x05ac, 0x024f);
++  assert.equal(rx?.transport, "receiver");
++  assert.equal(rx?.verified, false);
++  assert.equal(aulaS75ProProduct(0x0c45, 0xfefe)?.transport, "receiver");
++  assert.equal(aulaS75ProProduct(0x1234, 0x5678), undefined);
++});
++
++test("USB command packets match captured official bytes", () => {
++  const begin = encodeS75ProCommand({ op: AULA_S75_PRO_OP.begin });
++  assert.equal(toHex(begin.subarray(0, 12)), "04 18 00 00 00 00 00 00 00 00 00 00");
++  const header = encodeS75ProCommand({ op: AULA_S75_PRO_OP.lighting, count: 1 });
++  assert.equal(header[1], 0x13);
++  assert.equal(header[8], 1);
++  const screen = encodeS75ProCommand({ op: AULA_S75_PRO_OP.screen, b2: 1, count: 0x123 });
++  assert.equal(screen[2], 1);
++  assert.equal(screen[8], 0x23);
++  assert.equal(screen[9], 0x01);
++
++  // Live reply: echo with status byte 3 = 0x01.
++  const reply = new Uint8Array(64);
++  reply.set([0x04, 0x18, 0x00, 0x01], 0);
++  const decoded = decodeS75ProReply(reply);
++  assert.equal(decoded?.op, 0x18);
++  assert.equal(decoded?.status, 0x01);
++  assert.equal(decodeS75ProReply(new Uint8Array(32)), null);
++});
++
++test("lighting payload matches the vendor DB row and live static-red capture", () => {
++  // t_light_data status row: mode 8, colourful=1, brightness 5, speed 3, colour 255 (red).
++  const payload = encodeAulaS75ProLightingPayload({
++    mode: 8, r: 255, g: 0, b: 0, colorful: true, brightness: 5, speed: 3, direction: 0,
++  });
++  assert.deepEqual(payload, [8, 255, 0, 0, 0, 0, 0, 0, 1, 5, 3, 0, 0, 0]);
++  assert.deepEqual(decodeAulaS75ProLightingPayload(Uint8Array.from(payload)), {
++    mode: 8, r: 255, g: 0, b: 0, colorful: true, brightness: 5, speed: 3, direction: 0,
++  });
++  assert.throws(
++    () => encodeAulaS75ProLightingPayload({ mode: 20, r: 0, g: 0, b: 0, colorful: false, brightness: 5, speed: 3, direction: 0 }),
++    RangeError,
++  );
++  assert.throws(
++    () => encodeAulaS75ProLightingPayload({ mode: 1, r: 0, g: 0, b: 0, colorful: false, brightness: 6, speed: 3, direction: 0 }),
++    RangeError,
++  );
++
++  const packet = encodeAulaS75ProDataPacket(payload);
++  assert.equal(packet.length, 64);
++  assert.equal(packet[62], 0xaa);
++  assert.equal(packet[63], 0x55);
++
++  assert.deepEqual(encodeAulaS75ProPerKeyModePayload(5), [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0]);
++  assert.deepEqual(encodeAulaS75ProSideLightPayload(0x24), [0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++  assert.throws(() => encodeAulaS75ProSideLightPayload(0x99), RangeError);
++});
++
++test("settings and clock payloads match official builders byte-for-byte", () => {
++  const settings = encodeAulaS75ProSettingsPayload({
++    winLock: true, altF4: false, altTab: true, fnToggle: false, sleepIndex: 2, response: 4,
++  });
++  assert.deepEqual(settings, [0, 1, 1, 0, 1, 0, 2, 0, 4, 0, 0, 0, 0, 0]);
++  assert.deepEqual(decodeAulaS75ProSettingsPayload(Uint8Array.from(settings)), {
++    winLock: true, altF4: false, altTab: true, fnToggle: false, sleepIndex: 2, response: 4,
++  });
++
++  // 2026-12-15 was a Tuesday (dayOfWeek 2).
++  const clock = encodeAulaS75ProClockPayload(new Date(2026, 11, 15, 13, 5, 9), 0);
++  assert.deepEqual(clock, [0x04, 0x01, 0x5a, 26, 12, 15, 13, 5, 9, 0, 2]);
++  const clockSlot2 = encodeAulaS75ProClockPayload(new Date(2026, 11, 15, 13, 5, 9), 1);
++  assert.equal(clockSlot2[1], 2);
++});
++
++test("per-key block encodes [index,R,G,B] at index*4 with AA55 trailer (live fixture)", () => {
++  const block = encodeAulaS75ProPerKeyBlock([{ index: 1, r: 0, g: 255, b: 0 }]);
++  assert.equal(block.length, AULA_S75_PRO_BLOCK_SIZE);
++  assert.deepEqual([...block.subarray(4, 8)], [1, 0, 255, 0]);
++  assert.equal(block[574], 0xaa);
++  assert.equal(block[575], 0x55);
++
++  // F5 read-back fixture: static red snapshot decoded to (253,0,0).
++  const stream = new Uint8Array(576);
++  stream.set([1, 253, 0, 0], 4);
++  stream.set([2, 253, 0, 0], 8);
++  assert.deepEqual(decodeAulaS75ProPerKeyBlock(stream), [
++    { index: 1, r: 253, g: 0, b: 0 },
++    { index: 2, r: 253, g: 0, b: 0 },
++  ]);
++  // Fragmentation: 9 packets of 64.
++  assert.equal(fragmentS75ProBlock(block).length, 9);
++  assert.throws(() => fragmentS75ProBlock(new Uint8Array(10)), RangeError);
++});
++
++test("live-light block packs entries sequentially without trailer", () => {
++  const block = encodeAulaS75ProLiveBlock([
++    { index: 1, r: 255, g: 0, b: 0 },
++    { index: 94, r: 0, g: 10, b: 20 },
++  ]);
++  assert.equal(block.length, 512);
++  assert.deepEqual([...block.subarray(0, 8)], [1, 255, 0, 0, 94, 0, 10, 20]);
++  assert.equal(block[62], 0);
++});
++
++test("keymap actions encode per official type table and round-trip", () => {
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "default" }), [0, 0, 0, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "disabled" }), [0x05, 0x03, 0, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "key", hidUsage: 0x04, mods: 0 }), [0x02, 0, 0x04, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "key", hidUsage: 0xe1, mods: 0 }), [0x02, 0x02, 0, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "key", hidUsage: 0x04, mods: 0x05 }), [0x02, 0x05, 0x04, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "media", usage: 0x00e9 }), [0x03, 0xe9, 0x00, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "mouse", bytes: [0x03, 0x01] }), [0x01, 0x03, 0x01, 0]);
++  assert.deepEqual(encodeAulaS75ProKeyAction({ type: "macro", index: 2, playMode: 1, loops: 3 }), [0x06, 2, 1, 3]);
++
++  const block = encodeAulaS75ProKeymapBlock(new Map([
++    [1, { type: "key" as const, hidUsage: 0x04, mods: 0 }],
++    [85, { type: "disabled" as const }],
++  ]));
++  assert.deepEqual([...block.subarray(4, 8)], [2, 0, 4, 0]);
++  assert.equal(block[574], 0xaa);
++  const decoded = decodeAulaS75ProKeymapBlock(block);
++  assert.deepEqual(decoded.get(1), { type: "key", hidUsage: 0x04, mods: 0 });
++  assert.deepEqual(decoded.get(85), { type: "disabled" });
++  assert.throws(() => encodeAulaS75ProKeymapBlock(new Map([[999, { type: "default" }]])), RangeError);
++});
++
++test("macro image matches official layout (400-byte index, 8-byte record headers)", () => {
++  const image = encodeAulaS75ProMacroImage([{
++    steps: [
++      { type: "keyDown", hidUsage: 0x04 },
++      { type: "delay", ms: 50 },
++      { type: "keyUp", hidUsage: 0x04 },
++    ],
++  }]);
++  // len = 400 + 8 + 12 = 420 -> 8 packets.
++  assert.equal(image.length, 512);
++  assert.deepEqual([...image.subarray(0, 4)], [0x90, 0x01, 0x00, 0x00]); // offset 400 LE
++  assert.deepEqual([...image.subarray(400, 420)], [
++    0x03, 0x00, 0, 0, 0, 0, 0, 0,
++    0, 0, 0x04, 0xb0,
++    50, 0, 0, 0x50,
++    0, 0, 0x04, 0x30,
++  ]);
++  assert.equal(image[510], 0xaa);
++  assert.equal(image[511], 0x55);
++  // Empty slots are FF-filled.
++  assert.deepEqual([...image.subarray(4, 8)], [0xff, 0xff, 0xff, 0xff]);
++
++  const decoded = decodeAulaS75ProMacroImage(image);
++  assert.deepEqual(decoded, [{
++    steps: [
++      { type: "keyDown", hidUsage: 0x04 },
++      { type: "delay", ms: 50 },
++      { type: "keyUp", hidUsage: 0x04 },
++    ],
++  }]);
++
++  // Empty table.
++  const empty = encodeAulaS75ProMacroImage([]);
++  assert.equal(empty.length, 512);
++  assert.deepEqual(decodeAulaS75ProMacroImage(empty), []);
++
++  // Delay clamp: below minimum becomes 10 ms.
++  const clamped = encodeAulaS75ProMacroImage([{ steps: [{ type: "delay", ms: 1 }] }]);
++  assert.equal(clamped[400 + 8], 10);
++});
++
++test("screen image: 256-byte header, RGB565 frames, 4096 padding", () => {
++  const rgba = new Uint8Array(135 * 240 * 4); // all black
++  const image = encodeAulaS75ProScreenImage([{ rgba, delayMs: 100 }]);
++  assert.equal(image.length, 65536); // 16 chunks
++  assert.equal(image[0], 1); // frame count
++  assert.equal(image[1], 50); // 100ms / 2
++  assert.equal(image[2], 0xff);
++  assert.equal(image[255], 0xff);
++  assert.equal(image[256], 0); // black RGB565 = 0x0000
++  assert.equal(image[image.length - 1], 0xff);
++
++  // Pure red first pixel -> RGB565 0xF800 little-endian bytes 00 F8.
++  const red = new Uint8Array(135 * 240 * 4);
++  red[0] = 255;
++  const redImage = encodeAulaS75ProScreenImage([{ rgba: red, delayMs: 40 }]);
++  assert.deepEqual([...redImage.subarray(256, 258)], [0x00, 0xf8]);
++
++  assert.throws(() => encodeAulaS75ProScreenImage([]), RangeError);
++});
++
++test("dongle frames: checksum, echo match, block chunking", () => {
++  const frame = encodeS75ProDongleFrame({ cmd: 0x05, data: [1, 2, 3], seq: 7 });
++  assert.equal(frame.length, 32);
++  assert.deepEqual([...frame.subarray(0, 7)], [5, 3, 7, 1, 2, 3, 0]);
++  assert.equal(frame[31], s75ProDongleChecksum(frame));
++  const decoded = decodeS75ProDongleFrame(frame);
++  assert.deepEqual(decoded, { cmd: 5, len: 3, seq: 7, data: Uint8Array.from([1, 2, 3]) });
++  // Windows shape: 33 bytes with leading report ID 0.
++  const win = new Uint8Array(33);
++  win.set(frame, 1);
++  assert.equal(decodeS75ProDongleFrame(win)?.cmd, 5);
++  // Bad checksum rejected.
++  const bad = Uint8Array.from(frame);
++  bad[31] ^= 0xff;
++  assert.equal(decodeS75ProDongleFrame(bad), null);
++
++  const light = encodeAulaS75ProDongleLightingFrame({
++    mode: 1, r: 255, g: 0, b: 0, colorful: false, brightness: 5, speed: 3, direction: 0,
++  });
++  assert.equal(light[0], 0x05);
++  assert.equal(light[1], 16);
++  assert.equal(light[3 + 14], 0xaa);
++  assert.equal(light[3 + 15], 0x55);
++
++  const battery = encodeAulaS75ProDongleBatteryFrame();
++  assert.deepEqual([...battery.subarray(0, 4)], [0x20, 1, 0, 0]);
++
++  const clock = encodeAulaS75ProDongleClockFrame(new Date(2026, 11, 15, 13, 5, 9), 0);
++  assert.equal(clock[0], 0x0c);
++  assert.equal(clock[1], 16);
++  assert.deepEqual([...clock.subarray(3, 8)], [1, 0x5a, 26, 12, 15]);
++
++  // 576-byte block -> 21 frames, last declares len 16.
++  const frames = encodeAulaS75ProDonglePerKeyFrames([{ index: 1, r: 0, g: 255, b: 0 }], 5);
++  assert.equal(frames.length, 22); // mode frame + 21 data frames
++  assert.equal(frames[1]![0], 0x14);
++  assert.equal(frames[21]![1], 16);
++  assert.equal(frames[21]![2], 20);
++
++  const blockFrames = fragmentS75ProDongleBlock(0x10, new Uint8Array(576));
++  assert.equal(blockFrames.length, 21);
++  assert.equal(blockFrames[20]![1], 16);
++
++  // Macro packet count formula: floor(len/28)+1+(len%28?1:0).
++  assert.equal(s75ProDongleMacroPacketCount(420), 16);
++  assert.equal(AULA_S75_PRO_DONGLE_CMD.battery, 0x20);
++});
+diff --git a/src/aula-s75pro/index.ts b/src/aula-s75pro/index.ts
+new file mode 100644
+index 0000000..8897c7f
+--- /dev/null
++++ b/src/aula-s75pro/index.ts
+@@ -0,0 +1,846 @@
++export * from "./transport.js";
++import {
++  AULA_S75_PRO_BODY_SIZE,
++  AULA_S75_PRO_DONGLE_DATA_SIZE,
++  encodeS75ProDongleFrame,
++  fragmentS75ProDongleBlock,
++  stampS75ProTrailer,
++  type AulaS75ProTransportKind,
++} from "./transport.js";
++
++/**
++ * Transport-independent codecs for the AULA S75 Pro (SONiX "04" family)
++ * over USB-C feature reports and the 2.4 GHz receiver.
++ *
++ * Evidence (PROTOCOL_S75_PRO.md): official DeviceDriver.exe decompilation
++ * + shipped config/layout XML, live USB-C captures for lighting, settings,
++ * clock, keymap, macros (ack-level) and per-key colours; receiver and TFT
++ * paths are statically verified against the official binary and
++ * cross-checked with AulaToolkit / aula-s75-pro-web-driver.
++ */
++
++export type { AulaS75ProTransportKind };
++
++export interface AulaS75ProProduct {
++  vendorId: number;
++  productId: number;
++  name: string;
++  transport: AulaS75ProTransportKind;
++  usagePage: number;
++  usage: number;
++  /** True only when exercised on physical hardware (USB-C here; receiver is static-only). */
++  verified: boolean;
++}
++
++export const AULA_S75_PRO_PRODUCTS: readonly AulaS75ProProduct[] = [
++  {
++    vendorId: 0x0c45,
++    productId: 0x800a,
++    name: "AULA S75 Pro",
++    transport: "usb",
++    usagePage: 0xff13,
++    usage: 0x0001,
++    verified: true,
++  },
++  {
++    vendorId: 0x05ac,
++    productId: 0x024f,
++    name: "AULA S75 Pro (2.4 GHz Receiver)",
++    transport: "receiver",
++    usagePage: 0xff60,
++    usage: 0x0061,
++    verified: false,
++  },
++  {
++    vendorId: 0x0c45,
++    productId: 0xfefe,
++    name: "AULA S75 Pro (2.4 GHz Receiver)",
++    transport: "receiver",
++    usagePage: 0xff60,
++    usage: 0x0061,
++    verified: false,
++  },
++];
++
++export function aulaS75ProProduct(vendorId: number, productId: number): AulaS75ProProduct | undefined {
++  return AULA_S75_PRO_PRODUCTS.find((entry) => entry.vendorId === vendorId && entry.productId === productId);
++}
++
++// ---------------------------------------------------------------------------
++// Layout (from rgb-keyboard.xml; key_index == light_index for every key)
++// ---------------------------------------------------------------------------
++
++export interface AulaS75ProKey {
++  index: number;
++  label: string;
++  /** Physical position in key units from the vendor layout rects (37px pitch, origin at first key). */
++  x: number;
++  /** Physical width in key units from the vendor layout rects. */
++  w: number;
++  hidUsage: number;
++  row: number;
++  col: number;
++}
++
++export const AULA_S75_PRO_KEYS: readonly AulaS75ProKey[] = [
++  { index: 1, label: "Esc", x: 0.00, w: 0.81, hidUsage: 0x29, row: 0, col: 0 },
++  { index: 2, label: "F1", x: 1.24, w: 0.81, hidUsage: 0x3a, row: 0, col: 1 },
++  { index: 3, label: "F2", x: 2.24, w: 0.81, hidUsage: 0x3b, row: 0, col: 2 },
++  { index: 4, label: "F3", x: 3.24, w: 0.81, hidUsage: 0x3c, row: 0, col: 3 },
++  { index: 5, label: "F4", x: 4.24, w: 0.81, hidUsage: 0x3d, row: 0, col: 4 },
++  { index: 6, label: "F5", x: 5.54, w: 0.81, hidUsage: 0x3e, row: 0, col: 5 },
++  { index: 7, label: "F6", x: 6.54, w: 0.81, hidUsage: 0x3f, row: 0, col: 6 },
++  { index: 8, label: "F7", x: 7.54, w: 0.81, hidUsage: 0x40, row: 0, col: 7 },
++  { index: 9, label: "F8", x: 8.54, w: 0.81, hidUsage: 0x41, row: 0, col: 8 },
++  { index: 10, label: "F9", x: 9.84, w: 0.81, hidUsage: 0x42, row: 0, col: 9 },
++  { index: 11, label: "F10", x: 10.84, w: 0.81, hidUsage: 0x43, row: 0, col: 10 },
++  { index: 12, label: "F11", x: 11.84, w: 0.81, hidUsage: 0x44, row: 0, col: 11 },
++  { index: 13, label: "F12", x: 12.84, w: 0.81, hidUsage: 0x45, row: 0, col: 12 },
++  { index: 119, label: "Del", x: 14.08, w: 0.81, hidUsage: 0x4c, row: 0, col: 13 },
++  { index: 19, label: "`~", x: 0.00, w: 0.81, hidUsage: 0x35, row: 1, col: 0 },
++  { index: 20, label: "1", x: 1.00, w: 0.81, hidUsage: 0x1e, row: 1, col: 1 },
++  { index: 21, label: "2", x: 2.00, w: 0.81, hidUsage: 0x1f, row: 1, col: 2 },
++  { index: 22, label: "3", x: 3.00, w: 0.81, hidUsage: 0x20, row: 1, col: 3 },
++  { index: 23, label: "4", x: 4.00, w: 0.81, hidUsage: 0x21, row: 1, col: 4 },
++  { index: 24, label: "5", x: 5.00, w: 0.81, hidUsage: 0x22, row: 1, col: 5 },
++  { index: 25, label: "6", x: 6.00, w: 0.81, hidUsage: 0x23, row: 1, col: 6 },
++  { index: 26, label: "7", x: 7.00, w: 0.81, hidUsage: 0x24, row: 1, col: 7 },
++  { index: 27, label: "8", x: 8.00, w: 0.81, hidUsage: 0x25, row: 1, col: 8 },
++  { index: 28, label: "9", x: 9.03, w: 0.81, hidUsage: 0x26, row: 1, col: 9 },
++  { index: 29, label: "0", x: 10.05, w: 0.81, hidUsage: 0x27, row: 1, col: 10 },
++  { index: 30, label: "-", x: 11.05, w: 0.81, hidUsage: 0x2d, row: 1, col: 11 },
++  { index: 31, label: "=", x: 12.05, w: 0.81, hidUsage: 0x2e, row: 1, col: 12 },
++  { index: 103, label: "Backspace", x: 13.08, w: 1.81, hidUsage: 0x2a, row: 1, col: 13 },
++  { index: 117, label: "Home", x: 15.54, w: 0.81, hidUsage: 0x4a, row: 1, col: 14 },
++  { index: 37, label: "Tab", x: 0.00, w: 1.30, hidUsage: 0x2b, row: 2, col: 0 },
++  { index: 38, label: "Q", x: 1.51, w: 0.81, hidUsage: 0x14, row: 2, col: 1 },
++  { index: 39, label: "W", x: 2.51, w: 0.81, hidUsage: 0x1a, row: 2, col: 2 },
++  { index: 40, label: "E", x: 3.51, w: 0.81, hidUsage: 0x08, row: 2, col: 3 },
++  { index: 41, label: "R", x: 4.51, w: 0.81, hidUsage: 0x15, row: 2, col: 4 },
++  { index: 42, label: "T", x: 5.51, w: 0.81, hidUsage: 0x17, row: 2, col: 5 },
++  { index: 43, label: "Y", x: 6.51, w: 0.81, hidUsage: 0x1c, row: 2, col: 6 },
++  { index: 44, label: "U", x: 7.54, w: 0.81, hidUsage: 0x18, row: 2, col: 7 },
++  { index: 45, label: "I", x: 8.54, w: 0.81, hidUsage: 0x0c, row: 2, col: 8 },
++  { index: 46, label: "O", x: 9.54, w: 0.81, hidUsage: 0x12, row: 2, col: 9 },
++  { index: 47, label: "P", x: 10.54, w: 0.81, hidUsage: 0x13, row: 2, col: 10 },
++  { index: 48, label: "[", x: 11.54, w: 0.81, hidUsage: 0x2f, row: 2, col: 11 },
++  { index: 49, label: "]", x: 12.57, w: 0.81, hidUsage: 0x30, row: 2, col: 12 },
++  { index: 67, label: "\\", x: 13.59, w: 1.30, hidUsage: 0x31, row: 2, col: 13 },
++  { index: 120, label: "End", x: 15.54, w: 0.81, hidUsage: 0x4d, row: 2, col: 14 },
++  { index: 55, label: "CapsLock", x: 0.00, w: 1.57, hidUsage: 0x39, row: 3, col: 0 },
++  { index: 56, label: "A", x: 1.76, w: 0.81, hidUsage: 0x04, row: 3, col: 1 },
++  { index: 57, label: "S", x: 2.76, w: 0.81, hidUsage: 0x16, row: 3, col: 2 },
++  { index: 58, label: "D", x: 3.78, w: 0.81, hidUsage: 0x07, row: 3, col: 3 },
++  { index: 59, label: "F", x: 4.78, w: 0.81, hidUsage: 0x09, row: 3, col: 4 },
++  { index: 60, label: "G", x: 5.78, w: 0.81, hidUsage: 0x0a, row: 3, col: 5 },
++  { index: 61, label: "H", x: 6.78, w: 0.81, hidUsage: 0x0b, row: 3, col: 6 },
++  { index: 62, label: "J", x: 7.78, w: 0.81, hidUsage: 0x0d, row: 3, col: 7 },
++  { index: 63, label: "K", x: 8.78, w: 0.81, hidUsage: 0x0e, row: 3, col: 8 },
++  { index: 64, label: "L", x: 9.81, w: 0.81, hidUsage: 0x0f, row: 3, col: 9 },
++  { index: 65, label: ";", x: 10.81, w: 0.81, hidUsage: 0x33, row: 3, col: 10 },
++  { index: 66, label: "'", x: 11.81, w: 0.81, hidUsage: 0x34, row: 3, col: 11 },
++  { index: 85, label: "Enter", x: 12.81, w: 2.08, hidUsage: 0x28, row: 3, col: 13 },
++  { index: 73, label: "L-Shift", x: 0.00, w: 2.08, hidUsage: 0xe1, row: 4, col: 0 },
++  { index: 74, label: "Z", x: 2.27, w: 0.81, hidUsage: 0x1d, row: 4, col: 2 },
++  { index: 75, label: "X", x: 3.30, w: 0.81, hidUsage: 0x1b, row: 4, col: 3 },
++  { index: 76, label: "C", x: 4.30, w: 0.81, hidUsage: 0x06, row: 4, col: 4 },
++  { index: 77, label: "V", x: 5.30, w: 0.81, hidUsage: 0x19, row: 4, col: 5 },
++  { index: 78, label: "B", x: 6.30, w: 0.81, hidUsage: 0x05, row: 4, col: 6 },
++  { index: 79, label: "N", x: 7.30, w: 0.81, hidUsage: 0x11, row: 4, col: 7 },
++  { index: 80, label: "M", x: 8.30, w: 0.81, hidUsage: 0x10, row: 4, col: 8 },
++  { index: 81, label: ",", x: 9.32, w: 0.81, hidUsage: 0x36, row: 4, col: 9 },
++  { index: 82, label: ".", x: 10.32, w: 0.81, hidUsage: 0x37, row: 4, col: 10 },
++  { index: 83, label: "/", x: 11.32, w: 0.81, hidUsage: 0x38, row: 4, col: 11 },
++  { index: 84, label: "R-Shift", x: 12.35, w: 1.57, hidUsage: 0xe5, row: 4, col: 13 },
++  { index: 101, label: "Up", x: 14.30, w: 0.81, hidUsage: 0x52, row: 4, col: 14 },
++  { index: 91, label: "L-Ctrl", x: 0.00, w: 1.08, hidUsage: 0xe0, row: 5, col: 0 },
++  { index: 92, label: "L-Win", x: 1.27, w: 1.08, hidUsage: 0xe3, row: 5, col: 1 },
++  { index: 93, label: "L-Alt", x: 2.54, w: 1.08, hidUsage: 0xe2, row: 5, col: 2 },
++  { index: 94, label: "Space", x: 3.78, w: 6.05, hidUsage: 0x2c, row: 5, col: 6 },
++  { index: 95, label: "R-Alt", x: 10.11, w: 0.81, hidUsage: 0xe6, row: 5, col: 9 },
++  { index: 96, label: "Fn", x: 11.11, w: 0.81, hidUsage: 0xaf, row: 5, col: 10 },
++  { index: 98, label: "R-Ctrl", x: 12.11, w: 0.81, hidUsage: 0xe4, row: 5, col: 11 },
++  { index: 99, label: "Left", x: 13.27, w: 0.81, hidUsage: 0x50, row: 5, col: 12 },
++  { index: 100, label: "Down", x: 14.30, w: 0.81, hidUsage: 0x51, row: 5, col: 13 },
++  { index: 102, label: "Right", x: 15.32, w: 0.81, hidUsage: 0x4f, row: 5, col: 14 },
++];
++
++export const AULA_S75_PRO_KEY_INDEX_SET: ReadonlySet<number> = new Set(AULA_S75_PRO_KEYS.map((k) => k.index));
++export const AULA_S75_PRO_MAX_LIGHT_INDEX = 127;
++
++/** 576-byte keymap / per-key block (9 x 64-byte packets). */
++export const AULA_S75_PRO_BLOCK_SIZE = 576;
++
++// ---------------------------------------------------------------------------
++// Shared validation helpers
++// ---------------------------------------------------------------------------
++
++function assertByte(value: number, label: string): number {
++  if (!Number.isInteger(value) || value < 0 || value > 255) {
++    throw new RangeError(`AULA S75 Pro ${label} must be 0..255 (got ${value}).`);
++  }
++  return value;
++}
++
++function assertRange(value: number, min: number, max: number, label: string): number {
++  if (!Number.isInteger(value) || value < min || value > max) {
++    throw new RangeError(`AULA S75 Pro ${label} must be ${min}..${max} (got ${value}).`);
++  }
++  return value;
++}
++
++// ---------------------------------------------------------------------------
++// Lighting
++// ---------------------------------------------------------------------------
++
++// Mode 0 is labelled "Off" by the vendor/community lists, but live F5
++// captures show firmware treats it as an Esc-indicator effect (Esc stays
++// red at brightness > 0 regardless of RGB). True off is brightness 0.
++export const AULA_S75_PRO_LIGHTING_MODES = [
++  "Off",
++  "Static",
++  "Single On",
++  "Single Off",
++  "Glittering",
++  "Fluttering",
++  "Colourful",
++  "Breath",
++  "Spectrum",
++  "Outward",
++  "Scrolling",
++  "Rolling",
++  "Rotating",
++  "Explode",
++  "Launch",
++  "Ripples",
++  "Flowing",
++  "Pulsating",
++  "Tilt",
++  "Shuttle",
++] as const;
++
++export const AULA_S75_PRO_PER_KEY_MODE = 0x80;
++export const AULA_S75_PRO_LIGHTING_MAX_BRIGHTNESS = 5;
++export const AULA_S75_PRO_LIGHTING_MAX_SPEED = 5;
++export const AULA_S75_PRO_LIGHTING_MAX_DIRECTION = 3;
++
++export interface AulaS75ProLightingState {
++  mode: number;
++  r: number;
++  g: number;
++  b: number;
++  /** Cycle colours instead of using RGB (payload byte 8). */
++  colorful: boolean;
++  brightness: number;
++  speed: number;
++  direction: number;
++}
++
++export const AULA_S75_PRO_DEFAULT_LIGHTING: AulaS75ProLightingState = {
++  mode: 11,
++  r: 255,
++  g: 255,
++  b: 255,
++  colorful: true,
++  brightness: 5,
++  speed: 3,
++  direction: 0,
++};
++
++/** Encodes the 14-byte lighting payload (op 0x13 data packet contents). */
++export function encodeAulaS75ProLightingPayload(state: AulaS75ProLightingState): number[] {
++  assertRange(state.mode, 0, 0xff, "lighting mode");
++  if (state.mode !== AULA_S75_PRO_PER_KEY_MODE && state.mode >= AULA_S75_PRO_LIGHTING_MODES.length) {
++    throw new RangeError(`Unsupported AULA S75 Pro lighting mode ${state.mode}.`);
++  }
++  assertByte(state.r, "red");
++  assertByte(state.g, "green");
++  assertByte(state.b, "blue");
++  assertRange(state.brightness, 0, AULA_S75_PRO_LIGHTING_MAX_BRIGHTNESS, "brightness");
++  assertRange(state.speed, 0, AULA_S75_PRO_LIGHTING_MAX_SPEED, "speed");
++  assertRange(state.direction, 0, AULA_S75_PRO_LIGHTING_MAX_DIRECTION, "direction");
++  return [
++    state.mode,
++    state.r,
++    state.g,
++    state.b,
++    0, 0, 0, 0,
++    state.colorful ? 1 : 0,
++    state.brightness,
++    state.speed,
++    state.direction,
++    0, 0,
++  ];
++}
++
++/** Decodes a 14-byte lighting payload (e.g. from a stored profile snapshot). */
++export function decodeAulaS75ProLightingPayload(payload: Uint8Array): AulaS75ProLightingState {
++  if (payload.length < 14) throw new RangeError("AULA S75 Pro lighting payload requires 14 bytes.");
++  return {
++    mode: payload[0]!,
++    r: payload[1]!,
++    g: payload[2]!,
++    b: payload[3]!,
++    colorful: payload[8] !== 0,
++    brightness: payload[9]!,
++    speed: payload[10]!,
++    direction: payload[11]!,
++  };
++}
++
++/** Lighting payload that switches the board to stored per-key colours. */
++export function encodeAulaS75ProPerKeyModePayload(brightness: number): number[] {
++  assertRange(brightness, 0, AULA_S75_PRO_LIGHTING_MAX_BRIGHTNESS, "brightness");
++  return [AULA_S75_PRO_PER_KEY_MODE, 0, 0, 0, 0, 0, 0, 0, 0, brightness, 0, 0, 0, 0];
++}
++
++/** Side/bottom light-bar codes carried in lighting payload byte 0. */
++export const AULA_S75_PRO_SIDE_LIGHT = {
++  on: 0x20,
++  off: 0x24,
++} as const;
++
++export const AULA_S75_PRO_SIDE_LIGHT_CODES = [0x20, 0x21, 0x22, 0x23, 0x24] as const;
++
++/** Encodes a side-bar payload: `[code, 0...]` (14 bytes). */
++export function encodeAulaS75ProSideLightPayload(code: number): number[] {
++  if (!(AULA_S75_PRO_SIDE_LIGHT_CODES as readonly number[]).includes(code)) {
++    throw new RangeError(`Unknown AULA S75 Pro side-light code 0x${code.toString(16)}.`);
++  }
++  const payload = new Array<number>(14).fill(0);
++  payload[0] = code;
++  return payload;
++}
++
++/** Wraps a payload (<=64 bytes) in one 64-byte data packet with the AA55 trailer at 62. */
++export function encodeAulaS75ProDataPacket(payload: ArrayLike<number>): Uint8Array<ArrayBuffer> {
++  if (payload.length > AULA_S75_PRO_BODY_SIZE) throw new RangeError("S75 Pro data packet payload too long.");
++  const packet = new Uint8Array(AULA_S75_PRO_BODY_SIZE);
++  for (let i = 0; i < payload.length; i += 1) packet[i] = payload[i]! & 0xff;
++  return stampS75ProTrailer(packet);
++}
++
++// ---------------------------------------------------------------------------
++// Per-key colours (576-byte block) + F5 read-back decode
++// ---------------------------------------------------------------------------
++
++export interface AulaS75ProKeyColor {
++  index: number;
++  r: number;
++  g: number;
++  b: number;
++}
++
++/** Encodes the 576-byte per-key block: `[index, R, G, B]` at `index*4`, AA55 trailer. */
++export function encodeAulaS75ProPerKeyBlock(entries: readonly AulaS75ProKeyColor[]): Uint8Array<ArrayBuffer> {
++  const block = new Uint8Array(AULA_S75_PRO_BLOCK_SIZE);
++  for (const entry of entries) {
++    assertRange(entry.index, 1, AULA_S75_PRO_MAX_LIGHT_INDEX, "per-key index");
++    assertByte(entry.r, "red");
++    assertByte(entry.g, "green");
++    assertByte(entry.b, "blue");
++    block.set([entry.index, entry.r, entry.g, entry.b], entry.index * 4);
++  }
++  return stampS75ProTrailer(block);
++}
++
++/**
++ * Decodes an F5 read-back stream (576 bytes from count=9, or 192 from
++ * count=3). Slots whose index byte does not match their position are
++ * skipped (dark or not part of the snapshot).
++ */
++export function decodeAulaS75ProPerKeyBlock(stream: Uint8Array): AulaS75ProKeyColor[] {
++  const entries: AulaS75ProKeyColor[] = [];
++  for (let index = 1; index <= AULA_S75_PRO_MAX_LIGHT_INDEX; index += 1) {
++    const off = index * 4;
++    if (off + 3 >= stream.length) break;
++    if (stream[off] === index) {
++      entries.push({ index, r: stream[off + 1]!, g: stream[off + 2]!, b: stream[off + 3]! });
++    }
++  }
++  return entries;
++}
++
++// ---------------------------------------------------------------------------
++// Live-light stream (512-byte packed block, count=8 packets)
++// ---------------------------------------------------------------------------
++
++export const AULA_S75_PRO_LIVE_BLOCK_SIZE = 512;
++export const AULA_S75_PRO_LIVE_PACKETS = 8;
++
++/** Packs entries sequentially `[index, R, G, B]` (layout order), zero padded. No trailer. */
++export function encodeAulaS75ProLiveBlock(entries: readonly AulaS75ProKeyColor[]): Uint8Array<ArrayBuffer> {
++  const block = new Uint8Array(AULA_S75_PRO_LIVE_BLOCK_SIZE);
++  let offset = 0;
++  for (const entry of entries) {
++    if (offset + 4 > block.length) break;
++    assertRange(entry.index, 1, AULA_S75_PRO_MAX_LIGHT_INDEX, "live-light index");
++    block.set([entry.index, assertByte(entry.r, "red"), assertByte(entry.g, "green"), assertByte(entry.b, "blue")], offset);
++    offset += 4;
++  }
++  return block;
++}
++
++// ---------------------------------------------------------------------------
++// Keymap (576-byte block per layer)
++// ---------------------------------------------------------------------------
++
++export type AulaS75ProKeyAction =
++  | { type: "default" }
++  | { type: "disabled" }
++  | { type: "key"; hidUsage: number; mods: number }
++  | { type: "media"; usage: number }
++  | { type: "mouse"; bytes: readonly [number, number] }
++  | { type: "macro"; index: number; playMode: number; loops: number }
++  | { type: "raw"; bytes: readonly [number, number, number, number] };
++
++export const AULA_S75_PRO_MOUSE_ACTIONS: ReadonlyArray<{ id: number; label: string; bytes: readonly [number, number] }> = [
++  { id: 1, label: "Left click", bytes: [0x01, 0x01] },
++  { id: 2, label: "Middle click", bytes: [0x01, 0x04] },
++  { id: 3, label: "Right click", bytes: [0x01, 0x02] },
++  { id: 4, label: "Double click", bytes: [0x01, 0x03] },
++  { id: 5, label: "Scroll up", bytes: [0x03, 0x01] },
++  { id: 6, label: "Scroll down", bytes: [0x03, 0xff] },
++  { id: 7, label: "Back", bytes: [0x01, 0x08] },
++  { id: 8, label: "Forward", bytes: [0x01, 0x10] },
++];
++
++/** Encodes one 4-byte keymap entry. */
++export function encodeAulaS75ProKeyAction(action: AulaS75ProKeyAction): [number, number, number, number] {
++  switch (action.type) {
++    case "default":
++      return [0, 0, 0, 0];
++    case "disabled":
++      return [0x05, 0x03, 0, 0];
++    case "key": {
++      assertByte(action.hidUsage, "HID usage");
++      assertByte(action.mods, "modifiers");
++      if (action.hidUsage >= 0xe0 && action.hidUsage <= 0xe7 && action.mods === 0) {
++        return [0x02, 1 << (action.hidUsage - 0xe0), 0, 0];
++      }
++      return [0x02, action.mods, action.hidUsage, 0];
++    }
++    case "media": {
++      if (!Number.isInteger(action.usage) || action.usage < 0 || action.usage > 0xffff) {
++        throw new RangeError(`Invalid consumer usage ${action.usage}.`);
++      }
++      return [0x03, action.usage & 0xff, (action.usage >> 8) & 0xff, 0];
++    }
++    case "mouse": {
++      const [b1, b2] = action.bytes;
++      return [0x01, assertByte(b1, "mouse byte 1"), assertByte(b2, "mouse byte 2"), 0];
++    }
++    case "macro":
++      return [
++        0x06,
++        assertByte(action.index, "macro index"),
++        assertByte(action.playMode, "macro play mode"),
++        assertByte(action.loops, "macro loops"),
++      ];
++    case "raw": {
++      const [b0, b1, b2, b3] = action.bytes;
++      return [assertByte(b0, "raw byte 0"), assertByte(b1, "raw byte 1"), assertByte(b2, "raw byte 2"), assertByte(b3, "raw byte 3")];
++    }
++  }
++}
++
++/** Decodes one 4-byte keymap entry (inverse of encode; type 0x07 kept as raw). */
++export function decodeAulaS75ProKeyAction(bytes: Uint8Array): AulaS75ProKeyAction {
++  const [b0, b1, b2, b3] = [bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0, bytes[3] ?? 0];
++  switch (b0) {
++    case 0x00:
++      return { type: "default" };
++    case 0x05:
++      if (b1 === 0x03 && b2 === 0 && b3 === 0) return { type: "disabled" };
++      return { type: "raw", bytes: [b0, b1, b2, b3] };
++    case 0x02:
++      if (b2 === 0 && b1 !== 0 && (b1 & (b1 - 1)) === 0 && b1 <= 0x80) {
++        return { type: "key", hidUsage: 0xe0 + Math.log2(b1), mods: 0 };
++      }
++      return { type: "key", hidUsage: b2, mods: b1 };
++    case 0x03:
++      return { type: "media", usage: b1 | (b2 << 8) };
++    case 0x01:
++      return { type: "mouse", bytes: [b1, b2] };
++    case 0x06:
++      return { type: "macro", index: b1, playMode: b2, loops: b3 };
++    default:
++      return { type: "raw", bytes: [b0, b1, b2, b3] };
++  }
++}
++
++/** Encodes one layer's 576-byte keymap block from an index -> action map. */
++export function encodeAulaS75ProKeymapBlock(actions: ReadonlyMap<number, AulaS75ProKeyAction>): Uint8Array<ArrayBuffer> {
++  const block = new Uint8Array(AULA_S75_PRO_BLOCK_SIZE);
++  for (const [index, action] of actions) {
++    if (!AULA_S75_PRO_KEY_INDEX_SET.has(index)) throw new RangeError(`Key index ${index} is not remappable on the S75 Pro.`);
++    block.set(encodeAulaS75ProKeyAction(action), index * 4);
++  }
++  return stampS75ProTrailer(block);
++}
++
++/** Decodes a 576-byte keymap block into index -> action (non-default entries only). */
++export function decodeAulaS75ProKeymapBlock(block: Uint8Array): Map<number, AulaS75ProKeyAction> {
++  const actions = new Map<number, AulaS75ProKeyAction>();
++  for (const key of AULA_S75_PRO_KEYS) {
++    const entry = block.subarray(key.index * 4, key.index * 4 + 4);
++    if (entry.length < 4) break;
++    const action = decodeAulaS75ProKeyAction(entry);
++    if (action.type !== "default") actions.set(key.index, action);
++  }
++  return actions;
++}
++
++// ---------------------------------------------------------------------------
++// Macros
++// ---------------------------------------------------------------------------
++
++export type AulaS75ProMacroStep =
++  | { type: "keyDown"; hidUsage: number }
++  | { type: "keyUp"; hidUsage: number }
++  | { type: "mouseDown"; button: number }
++  | { type: "mouseUp"; button: number }
++  | { type: "delay"; ms: number };
++
++export interface AulaS75ProMacro {
++  steps: readonly AulaS75ProMacroStep[];
++}
++
++export const AULA_S75_PRO_MAX_MACROS = 100;
++export const AULA_S75_PRO_MACRO_TABLE_BYTES = 400;
++export const AULA_S75_PRO_MACRO_MIN_DELAY_MS = 10;
++export const AULA_S75_PRO_MACRO_MAX_IMAGE_BYTES = 0xe00 - 64;
++
++export const AULA_S75_PRO_MACRO_FLAGS = {
++  keyDown: 0xb0,
++  keyUp: 0x30,
++  mouseDown: 0x90,
++  mouseUp: 0x10,
++  delay: 0x50,
++} as const;
++
++/** Encodes one 4-byte macro step `[delayLo, delayHi, code, flags]`. */
++export function encodeAulaS75ProMacroStep(step: AulaS75ProMacroStep): [number, number, number, number] {
++  switch (step.type) {
++    case "keyDown":
++      return [0, 0, assertByte(step.hidUsage, "HID usage"), AULA_S75_PRO_MACRO_FLAGS.keyDown];
++    case "keyUp":
++      return [0, 0, assertByte(step.hidUsage, "HID usage"), AULA_S75_PRO_MACRO_FLAGS.keyUp];
++    case "mouseDown":
++      return [0, 0, assertByte(step.button, "mouse button"), AULA_S75_PRO_MACRO_FLAGS.mouseDown];
++    case "mouseUp":
++      return [0, 0, assertByte(step.button, "mouse button"), AULA_S75_PRO_MACRO_FLAGS.mouseUp];
++    case "delay": {
++      if (!Number.isFinite(step.ms)) throw new RangeError(`Invalid macro delay ${step.ms}.`);
++      const ms = Math.min(0xffff, Math.max(AULA_S75_PRO_MACRO_MIN_DELAY_MS, Math.round(step.ms)));
++      return [ms & 0xff, (ms >> 8) & 0xff, 0, AULA_S75_PRO_MACRO_FLAGS.delay];
++    }
++  }
++}
++
++/** Decodes one 4-byte macro step; unknown flag bytes decode as a delay-free key event fallback. */
++export function decodeAulaS75ProMacroStep(bytes: Uint8Array): AulaS75ProMacroStep {
++  const [b0, b1, code, flags] = [bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0, bytes[3] ?? 0];
++  switch (flags) {
++    case AULA_S75_PRO_MACRO_FLAGS.keyDown:
++      return { type: "keyDown", hidUsage: code };
++    case AULA_S75_PRO_MACRO_FLAGS.keyUp:
++      return { type: "keyUp", hidUsage: code };
++    case AULA_S75_PRO_MACRO_FLAGS.mouseDown:
++      return { type: "mouseDown", button: code };
++    case AULA_S75_PRO_MACRO_FLAGS.mouseUp:
++      return { type: "mouseUp", button: code };
++    case AULA_S75_PRO_MACRO_FLAGS.delay:
++      return { type: "delay", ms: b0 | (b1 << 8) };
++    default:
++      return { type: "keyDown", hidUsage: code };
++  }
++}
++
++/** Unpadded macro image length: 400-byte index + records. */
++export function aulaS75ProMacroImageLength(macros: readonly AulaS75ProMacro[]): number {
++  return AULA_S75_PRO_MACRO_TABLE_BYTES + macros.reduce((sum, m) => sum + 8 + m.steps.length * 4, 0);
++}
++
++/**
++ * Encodes the full macro image padded to whole 64-byte packets
++ * (`floor(len/64) + (len%64 ? 2 : 1)` packets) with the AA55 trailer.
++ */
++export function encodeAulaS75ProMacroImage(macros: readonly AulaS75ProMacro[]): Uint8Array<ArrayBuffer> {
++  if (macros.length > AULA_S75_PRO_MAX_MACROS) throw new RangeError(`At most ${AULA_S75_PRO_MAX_MACROS} macros fit the S75 Pro table.`);
++  const len = aulaS75ProMacroImageLength(macros);
++  if (len > AULA_S75_PRO_MACRO_MAX_IMAGE_BYTES) {
++    throw new RangeError(`Macro image is ${len} bytes; the keyboard holds about ${AULA_S75_PRO_MACRO_MAX_IMAGE_BYTES}.`);
++  }
++  const packets = Math.floor(len / 64) + (len % 64 === 0 ? 1 : 2);
++  const image = new Uint8Array(packets * 64);
++  image.fill(0xff, 0, AULA_S75_PRO_MACRO_TABLE_BYTES);
++  let offset = AULA_S75_PRO_MACRO_TABLE_BYTES;
++  macros.forEach((macro, i) => {
++    image[i * 4] = offset & 0xff;
++    image[i * 4 + 1] = (offset >> 8) & 0xff;
++    image[i * 4 + 2] = 0;
++    image[i * 4 + 3] = 0;
++    image[offset] = macro.steps.length & 0xff;
++    image[offset + 1] = (macro.steps.length >> 8) & 0xff;
++    macro.steps.forEach((step, j) => image.set(encodeAulaS75ProMacroStep(step), offset + 8 + j * 4));
++    offset += 8 + macro.steps.length * 4;
++  });
++  return stampS75ProTrailer(image);
++}
++
++/** Decodes a macro image (index slots with offset 0 or 0xFFFF are empty). */
++export function decodeAulaS75ProMacroImage(image: Uint8Array): AulaS75ProMacro[] {
++  const macros: AulaS75ProMacro[] = [];
++  for (let slot = 0; slot < AULA_S75_PRO_MAX_MACROS; slot += 1) {
++    const off = image[slot * 4]! | (image[slot * 4 + 1]! << 8);
++    if (off === 0 || off === 0xffff || off + 2 > image.length) continue;
++    const count = image[off]! | (image[off + 1]! << 8);
++    const steps: AulaS75ProMacroStep[] = [];
++    for (let j = 0; j < count; j += 1) {
++      const stepOff = off + 8 + j * 4;
++      if (stepOff + 4 > image.length) break;
++      steps.push(decodeAulaS75ProMacroStep(image.subarray(stepOff, stepOff + 4)));
++    }
++    macros.push({ steps });
++  }
++  return macros;
++}
++
++// ---------------------------------------------------------------------------
++// Settings + clock
++// ---------------------------------------------------------------------------
++
++export interface AulaS75ProSettings {
++  winLock: boolean;
++  altF4: boolean;
++  altTab: boolean;
++  fnToggle: boolean;
++  /** 0 = Never, 1 = 1 min, 2 = 5 min, 3 = 30 min. */
++  sleepIndex: number;
++  /** Key response / debounce level 1..5. */
++  response: number;
++}
++
++export const AULA_S75_PRO_DEFAULT_SETTINGS: AulaS75ProSettings = {
++  winLock: false,
++  altF4: false,
++  altTab: false,
++  fnToggle: false,
++  sleepIndex: 0,
++  response: 2,
++};
++
++/** Encodes the 14-byte settings payload (op 0x17). */
++export function encodeAulaS75ProSettingsPayload(settings: AulaS75ProSettings): number[] {
++  assertRange(settings.sleepIndex, 0, 3, "sleep index");
++  assertRange(settings.response, 1, 5, "key response");
++  return [
++    0x00, 0x01,
++    settings.winLock ? 1 : 0,
++    settings.altF4 ? 1 : 0,
++    settings.altTab ? 1 : 0,
++    settings.fnToggle ? 1 : 0,
++    settings.sleepIndex,
++    0,
++    settings.response,
++    0, 0, 0, 0, 0,
++  ];
++}
++
++export function decodeAulaS75ProSettingsPayload(payload: Uint8Array): AulaS75ProSettings {
++  if (payload.length < 9) throw new RangeError("AULA S75 Pro settings payload requires 9 bytes.");
++  return {
++    winLock: payload[2] !== 0,
++    altF4: payload[3] !== 0,
++    altTab: payload[4] !== 0,
++    fnToggle: payload[5] !== 0,
++    sleepIndex: payload[6]!,
++    response: payload[8]!,
++  };
++}
++
++/**
++ * Encodes the clock data packet contents (official form):
++ * `[0x04, slot+1, 0x5A, year-2000, month, day, hour, minute, second, 0, dayOfWeek]`.
++ */
++export function encodeAulaS75ProClockPayload(date: Date, slot = 0): number[] {
++  assertRange(slot, 0, 254, "clock slot");
++  return [
++    0x04,
++    slot + 1,
++    0x5a,
++    (date.getFullYear() - 2000) & 0xff,
++    date.getMonth() + 1,
++    date.getDate(),
++    date.getHours(),
++    date.getMinutes(),
++    date.getSeconds(),
++    0,
++    date.getDay(),
++  ];
++}
++
++// ---------------------------------------------------------------------------
++// TFT screen
++// ---------------------------------------------------------------------------
++
++export const AULA_S75_PRO_SCREEN_WIDTH = 135;
++export const AULA_S75_PRO_SCREEN_HEIGHT = 240;
++export const AULA_S75_PRO_SCREEN_HEAD_BYTES = 256;
++export const AULA_S75_PRO_SCREEN_MAX_FRAMES = 141;
++export const AULA_S75_PRO_SCREEN_CHUNK_BYTES = 4096;
++export const AULA_S75_PRO_SCREEN_FRAME_BYTES = AULA_S75_PRO_SCREEN_WIDTH * AULA_S75_PRO_SCREEN_HEIGHT * 2;
++
++export interface AulaS75ProScreenFrame {
++  /** RGBA pixels, width*height*4 bytes, rows top-down. */
++  rgba: ArrayLike<number>;
++  delayMs: number;
++}
++
++/** RGB565 little-endian conversion (rows top-down). */
++export function encodeAulaS75ProRgb565(rgba: ArrayLike<number>, out: Uint8Array, offset: number): void {
++  const pixels = AULA_S75_PRO_SCREEN_WIDTH * AULA_S75_PRO_SCREEN_HEIGHT;
++  if (rgba.length < pixels * 4) throw new RangeError("Frame RGBA buffer too small for 135x240.");
++  for (let i = 0, o = offset; i < pixels; i += 1, o += 2) {
++    const r = rgba[i * 4]!;
++    const g = rgba[i * 4 + 1]!;
++    const b = rgba[i * 4 + 2]!;
++    const v = ((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3);
++    out[o] = v & 0xff;
++    out[o + 1] = (v >> 8) & 0xff;
++  }
++}
++
++/** Number of 4096-byte chunks for a frame count. */
++export function aulaS75ProScreenChunkCount(frameCount: number): number {
++  return Math.ceil((AULA_S75_PRO_SCREEN_HEAD_BYTES + AULA_S75_PRO_SCREEN_FRAME_BYTES * frameCount) / AULA_S75_PRO_SCREEN_CHUNK_BYTES);
++}
++
++/**
++ * Builds the full screen image: 256-byte header (frame count + delay
++ * bytes in 2 ms units, 0xFF filled), frames back-to-back, 0xFF padding
++ * to a 4096 multiple.
++ */
++export function encodeAulaS75ProScreenImage(frames: readonly AulaS75ProScreenFrame[]): Uint8Array<ArrayBuffer> {
++  if (frames.length === 0) throw new RangeError("No TFT frames to upload.");
++  if (frames.length > AULA_S75_PRO_SCREEN_MAX_FRAMES) {
++    throw new RangeError(`At most ${AULA_S75_PRO_SCREEN_MAX_FRAMES} TFT frames fit the S75 Pro screen.`);
++  }
++  const image = new Uint8Array(aulaS75ProScreenChunkCount(frames.length) * AULA_S75_PRO_SCREEN_CHUNK_BYTES).fill(0xff);
++  image[0] = frames.length;
++  frames.forEach((frame, i) => {
++    image[1 + i] = Math.min(255, Math.max(1, Math.round(frame.delayMs / 2)));
++    encodeAulaS75ProRgb565(frame.rgba, image, AULA_S75_PRO_SCREEN_HEAD_BYTES + AULA_S75_PRO_SCREEN_FRAME_BYTES * i);
++  });
++  return image;
++}
++
++/**
++ * Builds the screen image from pre-encoded RGB565LE frames (the form the
++ * Desktop Rust encoder produces), avoiding an RGBA round-trip.
++ */
++export function encodeAulaS75ProScreenImageFromRgb565(
++  frames: readonly { rgb565le: Uint8Array; delayMs: number }[],
++): Uint8Array<ArrayBuffer> {
++  if (frames.length === 0) throw new RangeError("No TFT frames to upload.");
++  if (frames.length > AULA_S75_PRO_SCREEN_MAX_FRAMES) {
++    throw new RangeError(`At most ${AULA_S75_PRO_SCREEN_MAX_FRAMES} TFT frames fit the S75 Pro screen.`);
++  }
++  const image = new Uint8Array(aulaS75ProScreenChunkCount(frames.length) * AULA_S75_PRO_SCREEN_CHUNK_BYTES).fill(0xff);
++  image[0] = frames.length;
++  frames.forEach((frame, i) => {
++    if (frame.rgb565le.length !== AULA_S75_PRO_SCREEN_FRAME_BYTES) {
++      throw new RangeError(`TFT frame ${i} must be ${AULA_S75_PRO_SCREEN_FRAME_BYTES} RGB565 bytes (got ${frame.rgb565le.length}).`);
++    }
++    image[1 + i] = Math.min(255, Math.max(1, Math.round(frame.delayMs / 2)));
++    image.set(frame.rgb565le, AULA_S75_PRO_SCREEN_HEAD_BYTES + AULA_S75_PRO_SCREEN_FRAME_BYTES * i);
++  });
++  return image;
++}
++
++// ---------------------------------------------------------------------------
++// Dongle command frames (shared payloads, receiver transport)
++// ---------------------------------------------------------------------------
++
++/** Lighting frame: cmd 0x05, len 16, payload + AA55. */
++export function encodeAulaS75ProDongleLightingFrame(state: AulaS75ProLightingState, seq = 0): Uint8Array<ArrayBuffer> {
++  return encodeS75ProDongleFrame({
++    cmd: 0x05,
++    data: [...encodeAulaS75ProLightingPayload(state), 0xaa, 0x55],
++    seq,
++  });
++}
++
++/** Side-light frame: cmd 0x05, len 16, `[code, 0..., AA55@14]`. */
++export function encodeAulaS75ProDongleSideLightFrame(code: number, seq = 0): Uint8Array<ArrayBuffer> {
++  const data = encodeAulaS75ProSideLightPayload(code);
++  return encodeS75ProDongleFrame({
++    cmd: 0x05,
++    data: [...data, 0xaa, 0x55],
++    seq,
++  });
++}
++
++/** Settings frame: cmd 0x07, len 16, payload + AA55. */
++export function encodeAulaS75ProDongleSettingsFrame(settings: AulaS75ProSettings, seq = 0): Uint8Array<ArrayBuffer> {
++  return encodeS75ProDongleFrame({
++    cmd: 0x07,
++    data: [...encodeAulaS75ProSettingsPayload(settings), 0xaa, 0x55],
++    seq,
++  });
++}
++
++/**
++ * Clock frame: cmd 0x0C, len 16,
++ * data = `[slot+1, 0x5A, year-2000, month, day, hour, min, sec, 0, dow, 0,0,0, AA, 55]`
++ * (the USB payload's leading 0x04 is the USB packet prefix, not part of the dongle data).
++ */
++export function encodeAulaS75ProDongleClockFrame(date: Date, slot = 0, seq = 0): Uint8Array<ArrayBuffer> {
++  const fields = encodeAulaS75ProClockPayload(date, slot);
++  const data = new Array<number>(16).fill(0);
++  fields.slice(1).forEach((value, i) => { data[i] = value; });
++  data[14] = 0xaa;
++  data[15] = 0x55;
++  return encodeS75ProDongleFrame({ cmd: 0x0c, data, seq });
++}
++
++/** Battery query frame: cmd 0x20, len 1, data [0]. */
++export function encodeAulaS75ProDongleBatteryFrame(seq = 0): Uint8Array<ArrayBuffer> {
++  return encodeS75ProDongleFrame({ cmd: 0x20, data: [0], seq, len: 1 });
++}
++
++/** Keymap frames: cmd 0x10 (base) / 0x12 (fn), 21 x 28-byte chunks of the 576-byte block. */
++export function encodeAulaS75ProDongleKeymapFrames(
++  layer: "base" | "fn",
++  actions: ReadonlyMap<number, AulaS75ProKeyAction>,
++): Uint8Array<ArrayBuffer>[] {
++  return fragmentS75ProDongleBlock(layer === "base" ? 0x10 : 0x12, encodeAulaS75ProKeymapBlock(actions));
++}
++
++/** Per-key frames: mode frame (cmd 0x05, mode 0x80) then cmd 0x14 chunk frames. */
++export function encodeAulaS75ProDonglePerKeyFrames(
++  entries: readonly AulaS75ProKeyColor[],
++  brightness: number,
++): Uint8Array<ArrayBuffer>[] {
++  const mode = encodeAulaS75ProDongleLightingFrame({
++    mode: AULA_S75_PRO_PER_KEY_MODE,
++    r: 0, g: 0, b: 0,
++    colorful: false,
++    brightness,
++    speed: 0,
++    direction: 0,
++  });
++  return [mode, ...fragmentS75ProDongleBlock(0x14, encodeAulaS75ProPerKeyBlock(entries))];
++}
++
++/** Macro chunk frames: cmd 0x09 over the padded macro image. */
++export function encodeAulaS75ProDongleMacroFrames(macros: readonly AulaS75ProMacro[]): Uint8Array<ArrayBuffer>[] {
++  const image = encodeAulaS75ProMacroImage(macros);
++  const frames: Uint8Array<ArrayBuffer>[] = [];
++  for (let offset = 0, seq = 0; offset < image.length; offset += AULA_S75_PRO_DONGLE_DATA_SIZE, seq += 1) {
++    const chunk = image.subarray(offset, offset + AULA_S75_PRO_DONGLE_DATA_SIZE);
++    frames.push(encodeS75ProDongleFrame({ cmd: 0x09, data: Array.from(chunk), seq, len: chunk.length }));
++  }
++  return frames;
++}
+diff --git a/src/aula-s75pro/transport.ts b/src/aula-s75pro/transport.ts
+new file mode 100644
+index 0000000..5b9ddf0
+--- /dev/null
++++ b/src/aula-s75pro/transport.ts
+@@ -0,0 +1,272 @@
++/**
++ * AULA S75 Pro transport framing.
++ *
++ * USB-C: 64-byte bodies on the vendor feature report (report ID 0x00,
++ * usage page 0xFF13, usage 0x0001, interface MI_03 of 0x0C45:0x800A).
++ * The official Windows driver sends with `HidD_SetFeature(buf, 65)` and
++ * reads the reply in place with `IOCTL_HID_GET_FEATURE` (0xB0192); under
++ * WebHID / TauriHidDevice those are `sendFeatureReport(0, body)` and
++ * `receiveFeatureReport(0)`, which return the 64-byte body (ID stripped).
++ *
++ * 2.4 GHz receiver: 32-byte output/input report frames
++ * `[cmd, len, seq, data(28), sum8]` on usage page 0xFF60, usage 0x61.
++ *
++ * The TFT screen is a separate collection on the same USB product
++ * (0xFF68:0x0061, 4097-byte output reports); only constants live here.
++ *
++ * Evidence: PROTOCOL_S75_PRO.md (official driver decompilation + live
++ * USB-C captures; receiver statically verified, not live-tested).
++ */
++
++/** AULA S75 Pro USB-C vendor/product (SONiX). */
++export const AULA_S75_PRO_VENDOR_ID = 0x0c45;
++export const AULA_S75_PRO_USB_PID = 0x800a;
++/** 2.4 GHz receiver IDs from the official driver config.xml (05AC:024F)
++ *  plus the SONiX-VID revision reported by AulaToolkit (0C45:FEFE). */
++export const AULA_S75_PRO_RECEIVER_VENDOR_ID = 0x05ac;
++export const AULA_S75_PRO_RECEIVER_PID = 0x024f;
++export const AULA_S75_PRO_RECEIVER_ALT_VENDOR_ID = 0x0c45;
++export const AULA_S75_PRO_RECEIVER_ALT_PID = 0xfefe;
++
++/** USB configuration collection (MI_03): 65-byte feature reports. */
++export const AULA_S75_PRO_USB_USAGE_PAGE = 0xff13;
++export const AULA_S75_PRO_USB_USAGE = 0x0001;
++/** USB screen collection (MI_02): 4097-byte output reports. */
++export const AULA_S75_PRO_SCREEN_USAGE_PAGE = 0xff68;
++export const AULA_S75_PRO_SCREEN_USAGE = 0x0061;
++/** Receiver collection: 32-byte output/input reports. */
++export const AULA_S75_PRO_RECEIVER_USAGE_PAGE = 0xff60;
++export const AULA_S75_PRO_RECEIVER_USAGE = 0x0061;
++
++export type AulaS75ProTransportKind = "usb" | "receiver";
++
++export const AULA_S75_PRO_REPORT_ID = 0x00;
++export const AULA_S75_PRO_BODY_SIZE = 64;
++/** Full feature-report size including the report-ID byte. */
++export const AULA_S75_PRO_FEATURE_SIZE = 65;
++/** Official `cmd_delaytime` from rgb-keyboard.xml. */
++export const AULA_S75_PRO_CMD_DELAY_MS = 35;
++export const AULA_S75_PRO_TRAILER_0 = 0xaa;
++export const AULA_S75_PRO_TRAILER_1 = 0x55;
++
++/** Control opcodes (body byte 1). */
++export const AULA_S75_PRO_OP = {
++  end: 0x02,
++  keymapBase: 0x11,
++  lighting: 0x13,
++  macroData: 0x15,
++  settings: 0x17,
++  begin: 0x18,
++  macroBegin: 0x19,
++  liveLight: 0x20,
++  userLight: 0x23,
++  keymapFn: 0x27,
++  clock: 0x28,
++  screen: 0x72,
++  apply: 0xf0,
++  readColors: 0xf5,
++} as const;
++
++/** Status byte (body byte 3) in command replies. */
++export const AULA_S75_PRO_STATUS = {
++  ok: 0x01,
++  nak: 0xff,
++} as const;
++
++/**
++ * Builds a 64-byte control command body:
++ * `[0x04, op, b2, 0, 0,0,0,0, countLo, countHi, 0...]`.
++ */
++export function encodeS75ProCommand(options: {
++  op: number;
++  b2?: number;
++  count?: number;
++}): Uint8Array<ArrayBuffer> {
++  const { op, b2 = 0, count = 0 } = options;
++  if (!Number.isInteger(op) || op < 0 || op > 0xff) throw new RangeError(`Invalid S75 Pro op ${op}.`);
++  if (!Number.isInteger(b2) || b2 < 0 || b2 > 0xff) throw new RangeError(`Invalid S75 Pro b2 ${b2}.`);
++  if (!Number.isInteger(count) || count < 0 || count > 0xffff) throw new RangeError(`Invalid S75 Pro count ${count}.`);
++  const out = new Uint8Array(AULA_S75_PRO_BODY_SIZE);
++  out[0] = 0x04;
++  out[1] = op;
++  out[2] = b2;
++  out[8] = count & 0xff;
++  out[9] = (count >> 8) & 0xff;
++  return out;
++}
++
++/** Decodes a 64-byte reply body; the status byte is at offset 3. */
++export function decodeS75ProReply(body: Uint8Array): { op: number; b2: number; status: number; count: number; raw: Uint8Array } | null {
++  if (body.length !== AULA_S75_PRO_BODY_SIZE || body[0] !== 0x04) return null;
++  return {
++    op: body[1]!,
++    b2: body[2]!,
++    status: body[3]!,
++    count: body[8]! | (body[9]! << 8),
++    raw: body.slice(),
++  };
++}
++
++/** Splits a block into 64-byte data packets (last packet zero-padded). */
++export function fragmentS75ProBlock(block: Uint8Array): Uint8Array<ArrayBuffer>[] {
++  if (block.length === 0 || block.length % AULA_S75_PRO_BODY_SIZE !== 0) {
++    throw new RangeError(`S75 Pro block must be a non-empty multiple of ${AULA_S75_PRO_BODY_SIZE} bytes (got ${block.length}).`);
++  }
++  const packets: Uint8Array<ArrayBuffer>[] = [];
++  for (let offset = 0; offset < block.length; offset += AULA_S75_PRO_BODY_SIZE) {
++    const packet = new Uint8Array(AULA_S75_PRO_BODY_SIZE);
++    packet.set(block.subarray(offset, offset + AULA_S75_PRO_BODY_SIZE));
++    packets.push(packet);
++  }
++  return packets;
++}
++
++/** Stamps the AA55 block trailer into the final two bytes. */
++export function stampS75ProTrailer(block: Uint8Array): Uint8Array<ArrayBuffer> {
++  if (block.length < 2) throw new RangeError("S75 Pro block too short for trailer.");
++  const out = new Uint8Array(block);
++  out[out.length - 2] = AULA_S75_PRO_TRAILER_0;
++  out[out.length - 1] = AULA_S75_PRO_TRAILER_1;
++  return out;
++}
++
++/** One packet of a USB write session (command echo checked, data fire-and-forget). */
++export interface S75ProUsbPacket {
++  body: Uint8Array<ArrayBuffer>;
++  /** True for data-block packets: sent without a read-back ack check. */
++  data: boolean;
++  /** True when the reply status byte must be checked (all command packets). */
++  checkAck: boolean;
++}
++
++/**
++ * Builds the standard stored-write session:
++ * BEGIN -> HEADER(op, packetCount, b2) -> DATA... -> END -> APPLY?
++ */
++export function encodeS75ProUsbWriteSession(options: {
++  op: number;
++  b2?: number;
++  block: Uint8Array;
++  apply?: boolean;
++  begin?: boolean;
++}): S75ProUsbPacket[] {
++  const { op, b2 = 0, block, apply = true, begin = true } = options;
++  const packets: S75ProUsbPacket[] = [];
++  const cmd = (bodyOp: number, count = 0, cmdB2 = 0) => ({
++    body: encodeS75ProCommand({ op: bodyOp, b2: cmdB2, count }),
++    data: false,
++    checkAck: true,
++  });
++  if (begin) packets.push(cmd(AULA_S75_PRO_OP.begin));
++  const dataPackets = fragmentS75ProBlock(block);
++  packets.push(cmd(op, dataPackets.length, b2));
++  for (const body of dataPackets) packets.push({ body, data: true, checkAck: false });
++  packets.push(cmd(AULA_S75_PRO_OP.end));
++  if (apply) packets.push(cmd(AULA_S75_PRO_OP.apply));
++  return packets;
++}
++
++// ---------------------------------------------------------------------------
++// 2.4 GHz receiver framing (32-byte frames)
++// ---------------------------------------------------------------------------
++
++export const AULA_S75_PRO_DONGLE_FRAME_SIZE = 32;
++export const AULA_S75_PRO_DONGLE_DATA_SIZE = 28;
++
++export const AULA_S75_PRO_DONGLE_CMD = {
++  lighting: 0x05,
++  settings: 0x07,
++  macro: 0x09,
++  clock: 0x0c,
++  keymapBase: 0x10,
++  keymapFn: 0x12,
++  userLight: 0x14,
++  battery: 0x20,
++} as const;
++
++/** sum8 over frame bytes 0..30, stored at byte 31. */
++export function s75ProDongleChecksum(frame: ArrayLike<number>): number {
++  let sum = 0;
++  for (let i = 0; i < 31; i += 1) sum = (sum + (frame[i] ?? 0)) & 0xff;
++  return sum;
++}
++
++/** Encodes one 32-byte receiver frame (no report ID; WebHID strips it). */
++export function encodeS75ProDongleFrame(options: {
++  cmd: number;
++  data?: ArrayLike<number>;
++  seq?: number;
++  /** Declared data length; defaults to data.length. Must be <= 28. */
++  len?: number;
++}): Uint8Array<ArrayBuffer> {
++  const { cmd, data = [], seq = 0, len = data.length } = options;
++  if (!Number.isInteger(cmd) || cmd < 0 || cmd > 0xff) throw new RangeError(`Invalid dongle cmd ${cmd}.`);
++  if (!Number.isInteger(seq) || seq < 0 || seq > 0xff) throw new RangeError(`Invalid dongle seq ${seq}.`);
++  if (!Number.isInteger(len) || len < 0 || len > AULA_S75_PRO_DONGLE_DATA_SIZE) {
++    throw new RangeError(`Invalid dongle len ${len}.`);
++  }
++  if (data.length > AULA_S75_PRO_DONGLE_DATA_SIZE) {
++    throw new RangeError(`Dongle data too long (${data.length} > ${AULA_S75_PRO_DONGLE_DATA_SIZE}).`);
++  }
++  const frame = new Uint8Array(AULA_S75_PRO_DONGLE_FRAME_SIZE);
++  frame[0] = cmd;
++  frame[1] = len;
++  frame[2] = seq;
++  for (let i = 0; i < data.length; i += 1) frame[3 + i] = data[i]! & 0xff;
++  frame[31] = s75ProDongleChecksum(frame);
++  return frame;
++}
++
++export interface S75ProDongleFrame {
++  cmd: number;
++  len: number;
++  seq: number;
++  data: Uint8Array;
++}
++
++/** Normalizes a WebHID payload (32 bytes) or full Windows frame (33 bytes with ID 0). */
++export function decodeS75ProDongleFrame(source: DataView | Uint8Array): S75ProDongleFrame | null {
++  const bytes = source instanceof Uint8Array
++    ? source
++    : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
++  let frame: Uint8Array;
++  if (bytes.length === AULA_S75_PRO_DONGLE_FRAME_SIZE + 1 && bytes[0] === 0x00) {
++    frame = bytes.subarray(1);
++  } else if (bytes.length >= AULA_S75_PRO_DONGLE_FRAME_SIZE) {
++    frame = bytes.subarray(0, AULA_S75_PRO_DONGLE_FRAME_SIZE);
++  } else {
++    return null;
++  }
++  if (frame[31] !== s75ProDongleChecksum(frame)) return null;
++  const len = frame[1]!;
++  if (len > AULA_S75_PRO_DONGLE_DATA_SIZE) return null;
++  return { cmd: frame[0]!, len, seq: frame[2]!, data: frame.slice(3, 3 + len) };
++}
++
++/** True when a reply echoes the sent frame's first three bytes (official match rule). */
++export function s75ProDongleIsEcho(sent: Uint8Array, reply: S75ProDongleFrame): boolean {
++  return reply.cmd === sent[0] && reply.len === sent[1] && reply.seq === sent[2];
++}
++
++/**
++ * Splits a block into 28-byte dongle chunk frames: every frame declares
++ * len=28 except the last, which declares the remainder (16 for 576-byte
++ * blocks). An exact multiple still gets a final remainder frame of len 0
++ * only when `emptyTail` semantics of the macro stream apply (see
++ * `s75ProDongleMacroPacketCount`); keymap/per-key blocks are 576 bytes.
++ */
++export function fragmentS75ProDongleBlock(cmd: number, block: Uint8Array): Uint8Array<ArrayBuffer>[] {
++  if (block.length === 0) throw new RangeError("Cannot fragment an empty block.");
++  const frames: Uint8Array<ArrayBuffer>[] = [];
++  let seq = 0;
++  for (let offset = 0; offset < block.length; offset += AULA_S75_PRO_DONGLE_DATA_SIZE, seq += 1) {
++    const chunk = block.subarray(offset, offset + AULA_S75_PRO_DONGLE_DATA_SIZE);
++    frames.push(encodeS75ProDongleFrame({ cmd, data: Array.from(chunk), seq, len: chunk.length }));
++  }
++  return frames;
++}
++
++/** Official macro-stream frame count over the receiver. */
++export function s75ProDongleMacroPacketCount(byteLen: number): number {
++  return Math.floor(byteLen / AULA_S75_PRO_DONGLE_DATA_SIZE) + 1 + (byteLen % AULA_S75_PRO_DONGLE_DATA_SIZE !== 0 ? 1 : 0);
++}
+diff --git a/src/drivers/aula-s75pro/hid.test.ts b/src/drivers/aula-s75pro/hid.test.ts
+new file mode 100644
+index 0000000..78c7dc4
+--- /dev/null
++++ b/src/drivers/aula-s75pro/hid.test.ts
+@@ -0,0 +1,189 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import {
++  AULA_S75_PRO_OP,
++  AULA_S75_PRO_REPORT_ID,
++  encodeS75ProDongleFrame,
++} from "@openmouse/keyboard-protocol/aula-s75pro";
++import { AulaS75ProHidClient } from "./hid.ts";
++
++function collection(usagePage: number, usage: number): HIDCollectionInfo {
++  return { usagePage, usage, inputReports: [], outputReports: [], featureReports: [], children: [] };
++}
++
++interface FakeLog {
++  featureBodies: Uint8Array[];
++  reports: Uint8Array[];
++}
++
++function createFakeUsbDevice(asReceiver = false) {
++  const listeners = new Set<(event: HIDInputReportEvent) => void>();
++  const log: FakeLog = { featureBodies: [], reports: [] };
++  let lastBody = new Uint8Array(64);
++  let readColorsArmed = false;
++  let colorPulls = 0;
++
++  const device = {
++    vendorId: asReceiver ? 0x05ac : 0x0c45,
++    productId: asReceiver ? 0x024f : 0x800a,
++    productName: "AULA-S75Pro",
++    opened: false,
++    collections: asReceiver
++      ? [collection(0xff60, 0x61)]
++      : [collection(0xff13, 0x01), collection(0xff68, 0x61)],
++    async open() { this.opened = true; },
++    async close() { this.opened = false; },
++    addEventListener(_type: string, listener: (event: HIDInputReportEvent) => void) { listeners.add(listener); },
++    removeEventListener(_type: string, listener: (event: HIDInputReportEvent) => void) { listeners.delete(listener); },
++    async sendFeatureReport(_reportId: number, data: BufferSource) {
++      const body = new Uint8Array(data instanceof ArrayBuffer ? data : (data as Uint8ArrayView).buffer.slice(
++        (data as Uint8ArrayView).byteOffset,
++        (data as Uint8ArrayView).byteOffset + (data as Uint8ArrayView).byteLength,
++      )).slice(0, 64);
++      lastBody = body;
++      log.featureBodies.push(body);
++      if (body[0] === 0x04 && body[1] === AULA_S75_PRO_OP.readColors) {
++        readColorsArmed = true;
++        colorPulls = 0;
++      }
++    },
++    async receiveFeatureReport(_reportId: number): Promise<DataView> {
++      const out = new Uint8Array(64);
++      if (readColorsArmed) {
++        // First call after F5: header echo with status 01. Subsequent calls:
++        // data packets; only packet 0 carries the Esc green entry.
++        if (colorPulls === 0) {
++          out.set(lastBody);
++          out[3] = 0x01;
++          colorPulls = 1;
++          return new DataView(out.buffer);
++        }
++        const packet = colorPulls - 1;
++        if (packet === 0) out.set([1, 0, 253, 0], 4);
++        colorPulls += 1;
++        if (colorPulls > 9) readColorsArmed = false;
++        return new DataView(out.buffer);
++      }
++      out.set(lastBody);
++      out[3] = 0x01;
++      return new DataView(out.buffer);
++    },
++    async sendReport(_reportId: number, data: BufferSource) {
++      const bytes = new Uint8Array(data instanceof ArrayBuffer ? data : (data as Uint8ArrayView).buffer.slice(
++        (data as Uint8ArrayView).byteOffset,
++        (data as Uint8ArrayView).byteOffset + (data as Uint8ArrayView).byteLength,
++      ));
++      log.reports.push(bytes);
++      if (bytes.length === 4096) {
++        // Screen chunk: emit a bare input report so the upload ack resolves.
++        const event = {
++          reportId: AULA_S75_PRO_REPORT_ID,
++          data: new DataView(new Uint8Array(65).buffer),
++        } as unknown as HIDInputReportEvent;
++        queueMicrotask(() => { for (const listener of listeners) listener(event); });
++        return;
++      }
++      // Receiver echo reply (cmd/len/seq copied; battery percent 77 for cmd 0x20).
++      const reply = encodeS75ProDongleFrame({ cmd: bytes[0]!, len: bytes[1]!, seq: bytes[2]! });
++      if (bytes[0] === 0x20) reply[3] = 77;
++      // Recompute checksum after mutating the battery byte.
++      reply[31] = 0;
++      let sum = 0;
++      for (let i = 0; i < 31; i += 1) sum = (sum + reply[i]!) & 0xff;
++      reply[31] = sum;
++      const event = {
++        reportId: AULA_S75_PRO_REPORT_ID,
++        data: new DataView(reply.buffer, reply.byteOffset, reply.byteLength),
++      } as unknown as HIDInputReportEvent;
++      queueMicrotask(() => { for (const listener of listeners) listener(event); });
++    },
++  };
++
++  return { device: device as unknown as HIDDevice, log };
++}
++
++test("S75 Pro USB product gating uses catalog + collection", () => {
++  const { device } = createFakeUsbDevice();
++  assert.equal(AulaS75ProHidClient.isSupported(device), true);
++  const wrongPid = { ...device, productId: 0x1234 } as unknown as HIDDevice;
++  assert.equal(AulaS75ProHidClient.isSupported(wrongPid), false);
++  const { device: receiver } = createFakeUsbDevice(true);
++  assert.equal(AulaS75ProHidClient.isSupported(receiver), true);
++});
++
++test("USB lighting write sends begin/header/data/end/apply session", async () => {
++  const { device, log } = createFakeUsbDevice();
++  const client = new AulaS75ProHidClient(device);
++  await client.setLighting({ mode: 1, r: 255, g: 0, b: 0, colorful: false, brightness: 5, speed: 3, direction: 0 });
++  const ops = log.featureBodies.map((b) => b[1]);
++  // Command bodies carry op in byte1; the data packet carries mode 1 in byte0.
++  assert.equal(log.featureBodies.length, 5);
++  assert.deepEqual(ops.slice(0, 2), [0x18, 0x13]);
++  assert.equal(log.featureBodies[1]![8], 1); // count
++  assert.deepEqual([...log.featureBodies[2]!.subarray(0, 4)], [1, 255, 0, 0]);
++  assert.equal(log.featureBodies[2]![62], 0xaa);
++  assert.deepEqual(ops.slice(3), [0x02, 0xf0]);
++  await client.close();
++});
++
++test("USB settings write uses header b2=1 and no apply", async () => {
++  const { device, log } = createFakeUsbDevice();
++  const client = new AulaS75ProHidClient(device);
++  await client.setSettings({ winLock: true, altF4: false, altTab: false, fnToggle: false, sleepIndex: 0, response: 2 });
++  assert.equal(log.featureBodies.length, 4); // begin, header, data, end
++  assert.equal(log.featureBodies[1]![1], 0x17);
++  assert.equal(log.featureBodies[1]![2], 1); // b2
++  assert.deepEqual([...log.featureBodies[2]!.subarray(0, 9)], [0, 1, 1, 0, 0, 0, 0, 0, 2]);
++  await client.close();
++});
++
++test("USB readColors pulls header + 9 packets and decodes entries", async () => {
++  const { device, log } = createFakeUsbDevice();
++  const client = new AulaS75ProHidClient(device);
++  const colors = await client.readColors();
++  assert.deepEqual(colors, [{ index: 1, r: 0, g: 253, b: 0 }]);
++  assert.equal(log.featureBodies[0]![1], 0xf5);
++  assert.equal(log.featureBodies[0]![8], 9);
++  await client.close();
++});
++
++test("receiver lighting sends one 32-byte frame; battery reply parses percent", async () => {
++  const { device, log } = createFakeUsbDevice(true);
++  const client = new AulaS75ProHidClient(device);
++  await client.setLighting({ mode: 8, r: 255, g: 0, b: 0, colorful: true, brightness: 5, speed: 3, direction: 0 });
++  assert.equal(log.reports.length, 1);
++  assert.equal(log.reports[0]!.length, 32);
++  assert.equal(log.reports[0]![0], 0x05);
++  assert.equal(log.reports[0]![1], 16);
++  const percent = await client.readBattery();
++  assert.equal(percent, 77);
++  await client.close();
++});
++
++test("receiver keymap sends 21 chunk frames", async () => {
++  const { device, log } = createFakeUsbDevice(true);
++  const client = new AulaS75ProHidClient(device);
++  await client.setKeymap("base", new Map([[1, { type: "key", hidUsage: 0x04, mods: 0 }]]));
++  assert.equal(log.reports.length, 21);
++  assert.equal(log.reports[0]![0], 0x10);
++  assert.equal(log.reports[20]![1], 16);
++  assert.equal(log.reports[20]![2], 20);
++  await client.close();
++});
++
++test("screen upload sends 04/72 header then 4096-byte output reports", async () => {
++  const { device, log } = createFakeUsbDevice();
++  const client = new AulaS75ProHidClient(device);
++  const rgba = new Uint8Array(135 * 240 * 4);
++  await client.uploadScreen([{ rgba, delayMs: 100 }], { slot: 0 });
++  // Header exchange on control interface.
++  assert.equal(log.featureBodies[0]![1], 0x18);
++  assert.equal(log.featureBodies[1]![1], 0x72);
++  assert.equal(log.featureBodies[1]![2], 1); // slot+1
++  assert.equal(log.featureBodies[1]![8], 16); // chunk count
++  // 16 chunks x 4096 via sendReport.
++  assert.equal(log.reports.length, 16);
++  assert.equal(log.reports[0]!.length, 4096);
++  assert.equal(log.reports[0]![0], 1); // frame count byte
++  await client.close();
++});
+diff --git a/src/drivers/aula-s75pro/hid.ts b/src/drivers/aula-s75pro/hid.ts
+new file mode 100644
+index 0000000..a7fc9c9
+--- /dev/null
++++ b/src/drivers/aula-s75pro/hid.ts
+@@ -0,0 +1,640 @@
++import type {
++  KeyboardCommonControls,
++  KeyboardStatus,
++} from "../keyboard-types.ts";
++import {
++  AULA_S75_PRO_BLOCK_SIZE,
++  AULA_S75_PRO_CMD_DELAY_MS,
++  AULA_S75_PRO_DEFAULT_LIGHTING,
++  AULA_S75_PRO_DEFAULT_SETTINGS,
++  AULA_S75_PRO_LIGHTING_MAX_BRIGHTNESS,
++  AULA_S75_PRO_LIGHTING_MODES,
++  AULA_S75_PRO_OP,
++  AULA_S75_PRO_PER_KEY_MODE,
++  AULA_S75_PRO_REPORT_ID,
++  AULA_S75_PRO_SCREEN_CHUNK_BYTES,
++  AULA_S75_PRO_SIDE_LIGHT_CODES,
++  AULA_S75_PRO_STATUS,
++  aulaS75ProProduct,
++  decodeAulaS75ProPerKeyBlock,
++  decodeS75ProDongleFrame,
++  decodeS75ProReply,
++  encodeAulaS75ProClockPayload,
++  encodeAulaS75ProDataPacket,
++  encodeAulaS75ProDongleBatteryFrame,
++  encodeAulaS75ProDongleClockFrame,
++  encodeAulaS75ProDongleKeymapFrames,
++  encodeAulaS75ProDongleLightingFrame,
++  encodeAulaS75ProDongleMacroFrames,
++  encodeAulaS75ProDonglePerKeyFrames,
++  encodeAulaS75ProDongleSettingsFrame,
++  encodeAulaS75ProDongleSideLightFrame,
++  encodeAulaS75ProKeymapBlock,
++  encodeAulaS75ProLightingPayload,
++  encodeAulaS75ProLiveBlock,
++  encodeAulaS75ProMacroImage,
++  encodeAulaS75ProPerKeyBlock,
++  encodeAulaS75ProPerKeyModePayload,
++  encodeAulaS75ProScreenImage,
++  encodeAulaS75ProScreenImageFromRgb565,
++  encodeAulaS75ProSettingsPayload,
++  encodeAulaS75ProSideLightPayload,
++  encodeS75ProCommand,
++  fragmentS75ProBlock,
++  s75ProDongleIsEcho,
++  type AulaS75ProKeyAction,
++  type AulaS75ProKeyColor,
++  type AulaS75ProLightingState,
++  type AulaS75ProMacro,
++  type AulaS75ProProduct,
++  type AulaS75ProScreenFrame,
++  type AulaS75ProSettings,
++  type S75ProUsbPacket,
++} from "@openmouse/keyboard-protocol/aula-s75pro";
++import { encodeS75ProUsbWriteSession } from "@openmouse/keyboard-protocol/aula-s75pro";
++
++const ACK_RETRY_DELAY_MS = 5;
++const READ_REPLY_ATTEMPTS = 10;
++const DONGLE_REPLY_TIMEOUT_MS = 600;
++const DONGLE_INTER_FRAME_DELAY_MS = 2;
++const SCREEN_ACK_TIMEOUT_MS = 300;
++
++function hasCollection(collections: readonly HIDCollectionInfo[], usagePage: number, usage: number): boolean {
++  return collections.some(
++    (collection) =>
++      (collection.usagePage === usagePage && collection.usage === usage)
++      || hasCollection(collection.children, usagePage, usage),
++  );
++}
++
++function delay(ms: number): Promise<void> {
++  return new Promise((resolve) => setTimeout(resolve, ms));
++}
++
++function asError(error: unknown): Error {
++  return error instanceof Error ? error : new Error(String(error));
++}
++
++/** Keyboard state snapshot reported by `readStatus()` (no device read-back exists for most fields). */
++export interface AulaS75ProKeyboardState {
++  transport: "usb" | "receiver";
++  /** Last lighting state written through this client, or null when unknown (the board cannot report it). */
++  lighting: AulaS75ProLightingState | null;
++  batteryPercent: number | null;
++  verified: boolean;
++}
++
++/**
++ * WebHID/native client for the AULA S75 Pro over USB-C feature reports
++ * (0x0C45:0x800A, 0xFF13:0x0001) or its 2.4 GHz receiver
++ * (0x05AC:0x024F / 0x0C45:0xFEFE, 0xFF60:0x0061, 32-byte frames).
++ *
++ * The TFT screen lives on a second collection (0xFF68:0x0061). Hosts whose
++ * HIDDevice groups all collections of the product (OpenMouse Desktop's
++ * TauriHidDevice) can omit `screenDevice`; browser hosts must pass the
++ * screen interface device explicitly.
++ */
++export class AulaS75ProHidClient implements KeyboardCommonControls {
++  readonly device: HIDDevice;
++  readonly screenDevice: HIDDevice;
++  private queue: Promise<unknown> = Promise.resolve();
++  private listening = false;
++  private lastLighting: AulaS75ProLightingState | null = null;
++  private readonly dongleQueue: Array<{ cmd: number; len: number; seq: number; data: Uint8Array }> = [];
++  private readonly onInputReport = (event: HIDInputReportEvent) => {
++    const frame = decodeS75ProDongleFrame(event.data);
++    if (frame) this.dongleQueue.push(frame);
++  };
++
++  constructor(device: HIDDevice, screenDevice?: HIDDevice) {
++    this.device = device;
++    this.screenDevice = screenDevice ?? device;
++  }
++
++  static productFor(device: HIDDevice): AulaS75ProProduct | undefined {
++    const product = aulaS75ProProduct(device.vendorId, device.productId);
++    if (!product) return undefined;
++    // Native grouped adapters report every collection; WebHID exposes one
++    // collection per device. Accept either shape when the product's own
++    // collection is present (or collections are not reported at all).
++    return device.collections.length === 0 || hasCollection(device.collections, product.usagePage, product.usage)
++      ? product
++      : undefined;
++  }
++
++  static isSupported(device: HIDDevice): boolean {
++    return AulaS75ProHidClient.productFor(device) !== undefined;
++  }
++
++  /** True when this (grouped) device also carries the TFT screen collection. */
++  get hasScreenCollection(): boolean {
++    return hasCollection(this.device.collections, 0xff68, 0x0061);
++  }
++
++  private requireProduct(): AulaS75ProProduct {
++    const product = AulaS75ProHidClient.productFor(this.device);
++    if (!product) throw new Error("Not a supported AULA S75 Pro interface.");
++    return product;
++  }
++
++  private get isReceiver(): boolean {
++    return this.requireProduct().transport === "receiver";
++  }
++
++  async open(): Promise<void> {
++    this.requireProduct();
++    if (!this.device.opened) await this.device.open();
++    if (!this.listening) {
++      this.device.addEventListener("inputreport", this.onInputReport);
++      this.listening = true;
++    }
++    if (this.screenDevice !== this.device && !this.screenDevice.opened) {
++      await this.screenDevice.open();
++    }
++  }
++
++  async close(): Promise<void> {
++    await this.run(async () => {
++      if (this.listening) {
++        this.device.removeEventListener("inputreport", this.onInputReport);
++        this.listening = false;
++      }
++      this.dongleQueue.length = 0;
++      if (this.device.opened) await this.device.close();
++      if (this.screenDevice !== this.device && this.screenDevice.opened) {
++        await this.screenDevice.close();
++      }
++    });
++  }
++
++  // -------------------------------------------------------------------------
++  // Status
++  // -------------------------------------------------------------------------
++
++  async readStatus(): Promise<KeyboardStatus> {
++    return this.run(async () => {
++      const product = this.requireProduct();
++      await this.open();
++      let batteryPercent: number | null = null;
++      if (this.isReceiver) {
++        batteryPercent = await this.readBatteryInternal().catch(() => null);
++      } else {
++        // Presence probe only: the board has no identity/version read command.
++        await this.usbCommand(AULA_S75_PRO_OP.begin, { checkAck: false }).catch(() => undefined);
++        await this.usbCommand(AULA_S75_PRO_OP.end, { checkAck: false }).catch(() => undefined);
++      }
++      const lighting = this.lastLighting;
++      return {
++        brand: "AULA",
++        name: product.name,
++        connectionType: this.isReceiver ? "Wireless" : "Wired",
++        connectionDetail: this.isReceiver ? "2.4 GHz receiver" : "USB-C",
++        firmware: [],
++        firmwareVersion: null,
++        layout: "80-key 75%",
++        serial: null,
++        activeProfile: null,
++        profileCount: null,
++        profileNames: [],
++        batteryPercent,
++        batteryState: batteryPercent === null ? "Unknown" : batteryPercent >= 100 ? "Full" : "Discharging",
++        brightness: lighting
++          ? { value: lighting.brightness, min: 0, max: AULA_S75_PRO_LIGHTING_MAX_BRIGHTNESS }
++          : null,
++        lightingEffects: lighting
++          ? AULA_S75_PRO_LIGHTING_MODES.map((label, id) => ({ id: String(id), label }))
++          : [],
++        lightingEffect: lighting ? String(lighting.mode) : null,
++        aulaS75Pro: {
++          transport: product.transport,
++          lighting,
++          batteryPercent,
++          verified: product.verified,
++        } satisfies AulaS75ProKeyboardState,
++        ui: {
++          family: "aula-s75pro",
++          settingsReady: true,
++          defaultDisplayName: product.name,
++        },
++      };
++    });
++  }
++
++  // -------------------------------------------------------------------------
++  // Lighting
++  // -------------------------------------------------------------------------
++
++  async setLighting(state: AulaS75ProLightingState): Promise<AulaS75ProLightingState> {
++    const payload = encodeAulaS75ProLightingPayload(state);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        await this.dongleExchange(encodeAulaS75ProDongleLightingFrame(state));
++      } else {
++        await this.usbSession([
++          ...encodeS75ProUsbWriteSession({
++            op: AULA_S75_PRO_OP.lighting,
++            block: encodeAulaS75ProDataPacket(payload),
++          }),
++        ]);
++      }
++      this.lastLighting = { ...state };
++      return { ...state };
++    });
++  }
++
++  /** Side/bottom light bar (code 0x20 on, 0x24 off; 0x21-0x23 passed through). */
++  async setSideLight(code: number): Promise<void> {
++    const payload = encodeAulaS75ProSideLightPayload(code);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        await this.dongleExchange(encodeAulaS75ProDongleSideLightFrame(code));
++      } else {
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: AULA_S75_PRO_OP.lighting,
++          block: encodeAulaS75ProDataPacket(payload),
++        }));
++      }
++    });
++  }
++
++  async setBrightness(value: number): Promise<number> {
++    if (!this.lastLighting) {
++      throw new Error("Set the lighting effect first: the S75 Pro cannot report its current brightness.");
++    }
++    const next = { ...this.lastLighting, brightness: value };
++    await this.setLighting(next);
++    return value;
++  }
++
++  async setLightingEffect(id: string): Promise<void> {
++    const mode = Number(id);
++    if (!Number.isInteger(mode) || mode < 0 || mode >= AULA_S75_PRO_LIGHTING_MODES.length) {
++      throw new RangeError(`Unknown AULA S75 Pro lighting effect "${id}".`);
++    }
++    const base = this.lastLighting ?? { ...AULA_S75_PRO_DEFAULT_LIGHTING };
++    await this.setLighting({ ...base, mode });
++  }
++
++  /** Stored per-key colours: switches to per-key mode, then writes the 576-byte block. */
++  async setPerKeyColors(entries: readonly AulaS75ProKeyColor[], brightness = 5): Promise<void> {
++    const block = encodeAulaS75ProPerKeyBlock(entries);
++    const modePayload = encodeAulaS75ProPerKeyModePayload(brightness);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        for (const frame of encodeAulaS75ProDonglePerKeyFrames(entries, brightness)) {
++          await this.dongleExchange(frame);
++          await delay(DONGLE_INTER_FRAME_DELAY_MS);
++        }
++      } else {
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: AULA_S75_PRO_OP.lighting,
++          block: encodeAulaS75ProDataPacket(modePayload),
++        }));
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: AULA_S75_PRO_OP.userLight,
++          block,
++        }));
++      }
++      this.lastLighting = {
++        mode: AULA_S75_PRO_PER_KEY_MODE,
++        r: 0, g: 0, b: 0,
++        colorful: false,
++        brightness,
++        speed: 0,
++        direction: 0,
++      };
++    });
++  }
++
++  /**
++   * Reads the currently displayed LED colours (USB-C only).
++   * Sends `[04 F5 count=9]`, reads the header, then pulls 9 data packets.
++   */
++  async readColors(): Promise<AulaS75ProKeyColor[]> {
++    if (this.isReceiver) throw new Error("Reading displayed colours is only supported over USB-C.");
++    return this.run(async () => {
++      await this.open();
++      const stream = await this.usbReadColorStream();
++      return decodeAulaS75ProPerKeyBlock(stream);
++    });
++  }
++
++  /** Transient live-light frame (USB-C only; nothing is stored). */
++  async setLiveLight(entries: readonly AulaS75ProKeyColor[]): Promise<void> {
++    if (this.isReceiver) throw new Error("Live-light streaming is only supported over USB-C.");
++    const block = encodeAulaS75ProLiveBlock(entries);
++    return this.run(async () => {
++      await this.open();
++      const packets: S75ProUsbPacket[] = [{
++        body: encodeS75ProCommand({ op: AULA_S75_PRO_OP.liveLight, count: 8 }),
++        data: false,
++        checkAck: true,
++      }];
++      for (const body of fragmentS75ProBlock(block)) packets.push({ body, data: true, checkAck: false });
++      packets.push({
++        body: encodeS75ProCommand({ op: AULA_S75_PRO_OP.end }),
++        data: false,
++        checkAck: false,
++      });
++      await this.usbSession(packets);
++    });
++  }
++
++  // -------------------------------------------------------------------------
++  // Keymap, macros, settings, clock
++  // -------------------------------------------------------------------------
++
++  async setKeymap(layer: "base" | "fn", actions: ReadonlyMap<number, AulaS75ProKeyAction>): Promise<void> {
++    const block = encodeAulaS75ProKeymapBlock(actions);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        for (const frame of encodeAulaS75ProDongleKeymapFrames(layer, actions)) {
++          await this.dongleExchange(frame);
++          await delay(DONGLE_INTER_FRAME_DELAY_MS);
++        }
++      } else {
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: layer === "base" ? AULA_S75_PRO_OP.keymapBase : AULA_S75_PRO_OP.keymapFn,
++          block,
++        }));
++      }
++    });
++  }
++
++  async setMacros(macros: readonly AulaS75ProMacro[]): Promise<void> {
++    const image = encodeAulaS75ProMacroImage(macros);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        for (const frame of encodeAulaS75ProDongleMacroFrames(macros)) {
++          await this.dongleExchange(frame);
++          await delay(DONGLE_INTER_FRAME_DELAY_MS);
++        }
++      } else {
++        const packets: S75ProUsbPacket[] = [
++          { body: encodeS75ProCommand({ op: AULA_S75_PRO_OP.macroBegin }), data: false, checkAck: true },
++          { body: encodeS75ProCommand({ op: AULA_S75_PRO_OP.macroData, count: image.length / 64 }), data: false, checkAck: true },
++        ];
++        for (const body of fragmentS75ProBlock(image)) packets.push({ body, data: true, checkAck: false });
++        packets.push({ body: encodeS75ProCommand({ op: AULA_S75_PRO_OP.end }), data: false, checkAck: true });
++        await this.usbSession(packets);
++      }
++    });
++  }
++
++  async setSettings(settings: AulaS75ProSettings): Promise<void> {
++    const payload = encodeAulaS75ProSettingsPayload(settings);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        await this.dongleExchange(encodeAulaS75ProDongleSettingsFrame(settings));
++      } else {
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: AULA_S75_PRO_OP.settings,
++          b2: 1,
++          block: encodeAulaS75ProDataPacket(payload),
++          apply: false,
++        }));
++      }
++    });
++  }
++
++  /** Syncs the TFT clock (slot is the 0-based LCD slot index). */
++  async syncClock(date: Date = new Date(), slot = 0): Promise<void> {
++    const payload = encodeAulaS75ProClockPayload(date, slot);
++    return this.run(async () => {
++      await this.open();
++      if (this.isReceiver) {
++        await this.dongleExchange(encodeAulaS75ProDongleClockFrame(date, slot));
++      } else {
++        await this.usbSession(encodeS75ProUsbWriteSession({
++          op: AULA_S75_PRO_OP.clock,
++          block: encodeAulaS75ProDataPacket(payload),
++          apply: false,
++        }));
++      }
++    });
++  }
++
++  // -------------------------------------------------------------------------
++  // Battery (receiver only)
++  // -------------------------------------------------------------------------
++
++  async readBattery(): Promise<number | null> {
++    if (!this.isReceiver) return null;
++    return this.run(() => this.readBatteryInternal());
++  }
++
++  private async readBatteryInternal(): Promise<number | null> {
++    const reply = await this.dongleExchange(encodeAulaS75ProDongleBatteryFrame());
++    if (!reply || reply.cmd !== 0x20 || reply.data.length < 1) return null;
++    return Math.min(100, reply.data[0]!);
++  }
++
++  // -------------------------------------------------------------------------
++  // TFT screen (USB-C only)
++  // -------------------------------------------------------------------------
++
++  /**
++   * Uploads frames to the TFT (USB-C only). The image is built by
++   * `encodeAulaS75ProScreenImage`; `slot` is the 0-based LCD slot.
++   */
++  async uploadScreen(
++    frames: readonly AulaS75ProScreenFrame[],
++    options: { slot?: number; onProgress?: (doneChunks: number, totalChunks: number) => void } = {},
++  ): Promise<void> {
++    return this.uploadScreenImage(encodeAulaS75ProScreenImage(frames), options);
++  }
++
++  /** Uploads pre-encoded RGB565LE frames (Desktop Rust encoder output) without an RGBA round-trip. */
++  async uploadScreenEncoded(
++    frames: readonly { rgb565le: Uint8Array; delayMs: number }[],
++    options: { slot?: number; onProgress?: (doneChunks: number, totalChunks: number) => void } = {},
++  ): Promise<void> {
++    return this.uploadScreenImage(encodeAulaS75ProScreenImageFromRgb565(frames), options);
++  }
++
++  /** Streams a fully built screen image (4096-byte chunk multiples) to the TFT. */
++  async uploadScreenImage(
++    image: Uint8Array<ArrayBuffer>,
++    options: { slot?: number; onProgress?: (doneChunks: number, totalChunks: number) => void } = {},
++  ): Promise<void> {
++    if (this.isReceiver) throw new Error("TFT uploads are only supported over USB-C.");
++    const slot = options.slot ?? 0;
++    if (!Number.isInteger(slot) || slot < 0 || slot > 254) throw new RangeError(`Invalid LCD slot ${slot}.`);
++    if (image.length === 0 || image.length % AULA_S75_PRO_SCREEN_CHUNK_BYTES !== 0) {
++      throw new RangeError(`Screen image must be a whole number of ${AULA_S75_PRO_SCREEN_CHUNK_BYTES}-byte chunks.`);
++    }
++    const chunks = image.length / AULA_S75_PRO_SCREEN_CHUNK_BYTES;
++    return this.run(async () => {
++      await this.open();
++      if (this.screenDevice === this.device && this.device.collections.length > 0 && !this.hasScreenCollection) {
++        throw new Error("Screen interface not found: pass the 0xFF68:0x0061 device as screenDevice.");
++      }
++      await this.usbCommand(AULA_S75_PRO_OP.begin);
++      await this.usbCommand(AULA_S75_PRO_OP.screen, { b2: slot + 1, count: chunks });
++      try {
++        for (let i = 0; i < chunks; i += 1) {
++          const ack = this.nextScreenInput(SCREEN_ACK_TIMEOUT_MS);
++          await this.screenDevice.sendReport(
++            AULA_S75_PRO_REPORT_ID,
++            image.subarray(i * AULA_S75_PRO_SCREEN_CHUNK_BYTES, (i + 1) * AULA_S75_PRO_SCREEN_CHUNK_BYTES),
++          );
++          await ack;
++          options.onProgress?.(i + 1, chunks);
++        }
++      } catch (error) {
++        throw new Error(
++          `Stopped partway through the screen upload (${asError(error).message}). Unplug the keyboard, plug it back in, then try again.`,
++        );
++      }
++      await this.usbCommand(AULA_S75_PRO_OP.end, { checkAck: false });
++    });
++  }
++
++  private nextScreenInput(timeoutMs: number): Promise<void> {
++    return new Promise((resolve) => {
++      const done = () => {
++        clearTimeout(timer);
++        this.screenDevice.removeEventListener("inputreport", done);
++        resolve();
++      };
++      const timer = setTimeout(done, timeoutMs);
++      this.screenDevice.addEventListener("inputreport", done);
++    });
++  }
++
++  // -------------------------------------------------------------------------
++  // Reset (composite, mirroring the vendor flow; no dedicated opcode exists)
++  // -------------------------------------------------------------------------
++
++  async resetKeyboard(): Promise<void> {
++    await this.setMacros([]);
++    await this.setKeymap("base", new Map());
++    await this.setKeymap("fn", new Map());
++    await this.setSettings({ ...AULA_S75_PRO_DEFAULT_SETTINGS });
++    await this.setLighting({ ...AULA_S75_PRO_DEFAULT_LIGHTING });
++  }
++
++  async factoryReset(): Promise<void> {
++    await this.resetKeyboard();
++    await this.setPerKeyColors([], 5).catch(() => undefined);
++    await this.setSideLight(AULA_S75_PRO_SIDE_LIGHT_CODES[0]!).catch(() => undefined);
++    await this.setLighting({ ...AULA_S75_PRO_DEFAULT_LIGHTING });
++  }
++
++  // -------------------------------------------------------------------------
++  // USB feature-report transport
++  // -------------------------------------------------------------------------
++
++  private async usbCommand(
++    op: number,
++    options: { b2?: number; count?: number; checkAck?: boolean } = {},
++  ): Promise<Uint8Array> {
++    const { b2 = 0, count = 0, checkAck = true } = options;
++    const body = encodeS75ProCommand({ op, b2, count });
++    await delay(AULA_S75_PRO_CMD_DELAY_MS);
++    await this.device.sendFeatureReport(AULA_S75_PRO_REPORT_ID, body);
++    await delay(AULA_S75_PRO_CMD_DELAY_MS);
++    let reply = new Uint8Array(await this.device.receiveFeatureReport(AULA_S75_PRO_REPORT_ID).then(
++      (view) => new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
++    ));
++    let status = reply[3]!;
++    if (checkAck && status === AULA_S75_PRO_STATUS.nak) {
++      // Official FUN_0044efa0 behaviour: resend once on NAK.
++      await delay(ACK_RETRY_DELAY_MS);
++      await this.device.sendFeatureReport(AULA_S75_PRO_REPORT_ID, body);
++      await delay(AULA_S75_PRO_CMD_DELAY_MS);
++      reply = new Uint8Array(await this.device.receiveFeatureReport(AULA_S75_PRO_REPORT_ID).then(
++        (view) => new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
++      ));
++      status = reply[3]!;
++    }
++    if (checkAck && status !== AULA_S75_PRO_STATUS.ok) {
++      const decoded = decodeS75ProReply(reply);
++      throw new Error(
++        `AULA S75 Pro command 0x${op.toString(16).padStart(2, "0")} was not acknowledged (status 0x${status.toString(16)}${decoded ? "" : ", malformed reply"}).`,
++      );
++    }
++    return reply;
++  }
++
++  private async usbSession(packets: readonly S75ProUsbPacket[]): Promise<void> {
++    for (const packet of packets) {
++      const op = packet.body[1]!;
++      if (packet.data) {
++        await delay(AULA_S75_PRO_CMD_DELAY_MS);
++        await this.device.sendFeatureReport(AULA_S75_PRO_REPORT_ID, packet.body);
++      } else {
++        await this.usbCommand(op, {
++          b2: packet.body[2],
++          count: packet.body[8]! | (packet.body[9]! << 8),
++          checkAck: packet.checkAck,
++        });
++      }
++    }
++  }
++
++  private async usbReadColorStream(): Promise<Uint8Array> {
++    const request = encodeS75ProCommand({ op: AULA_S75_PRO_OP.readColors, count: 9 });
++    await delay(AULA_S75_PRO_CMD_DELAY_MS);
++    await this.device.sendFeatureReport(AULA_S75_PRO_REPORT_ID, request);
++    await delay(ACK_RETRY_DELAY_MS);
++    // Header read: retry until status 0x01 (official retries up to 10 times).
++    let header: Uint8Array | null = null;
++    for (let attempt = 0; attempt < READ_REPLY_ATTEMPTS; attempt += 1) {
++      const view = await this.device.receiveFeatureReport(AULA_S75_PRO_REPORT_ID);
++      const body = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
++      if (body[3] === AULA_S75_PRO_STATUS.ok) {
++        header = body;
++        break;
++      }
++      await delay(ACK_RETRY_DELAY_MS);
++    }
++    if (!header) throw new Error("AULA S75 Pro did not start the colour read-back (04 F5).");
++    const stream = new Uint8Array(AULA_S75_PRO_BLOCK_SIZE);
++    for (let packet = 0; packet < 9; packet += 1) {
++      await delay(3);
++      const view = await this.device.receiveFeatureReport(AULA_S75_PRO_REPORT_ID);
++      const body = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
++      stream.set(body.subarray(0, 64), packet * 64);
++    }
++    await this.usbCommand(AULA_S75_PRO_OP.end, { checkAck: false }).catch(() => undefined);
++    return stream;
++  }
++
++  // -------------------------------------------------------------------------
++  // Receiver transport (32-byte frames over output/input reports)
++  // -------------------------------------------------------------------------
++
++  private async dongleExchange(frame: Uint8Array<ArrayBuffer>): Promise<{ cmd: number; len: number; seq: number; data: Uint8Array } | null> {
++    this.dongleQueue.length = 0;
++    try {
++      await this.device.sendReport(AULA_S75_PRO_REPORT_ID, frame);
++    } catch {
++      await delay(10);
++      await this.device.sendReport(AULA_S75_PRO_REPORT_ID, frame);
++    }
++    const deadline = Date.now() + DONGLE_REPLY_TIMEOUT_MS;
++    while (Date.now() < deadline) {
++      const index = this.dongleQueue.findIndex((queued) => s75ProDongleIsEcho(frame, queued));
++      if (index >= 0) {
++        const [reply] = this.dongleQueue.splice(index, 1);
++        return reply!;
++      }
++      this.dongleQueue.length = 0;
++      await delay(5);
++    }
++    return null;
++  }
++
++  private run<T>(action: () => Promise<T>): Promise<T> {
++    const result = this.queue.then(action, action);
++    this.queue = result.then(() => undefined, () => undefined);
++    return result;
++  }
++}
+diff --git a/src/drivers/index.ts b/src/drivers/index.ts
+index a325e81..4eb4158 100644
+--- a/src/drivers/index.ts
++++ b/src/drivers/index.ts
+@@ -5,3 +5,4 @@ export * from "./registry.js";
+ export * from "./vendors.js";
+ export { AulaF99ProHidClient } from "./aula/hid.js";
+ export { AulaHfdKeyboardHidClient } from "./aula/hid.js";
++export { AulaS75ProHidClient } from "./aula-s75pro/hid.js";
+diff --git a/src/drivers/keyboard-types.ts b/src/drivers/keyboard-types.ts
+index c6280c9..b4286f1 100644
+--- a/src/drivers/keyboard-types.ts
++++ b/src/drivers/keyboard-types.ts
+@@ -44,6 +44,7 @@ import type { GloriousModel } from "@openmouse/keyboard-protocol/glorious";
+ import type { AulaKeyboardState } from "@openmouse/keyboard-protocol/aula";
+ import type { AulaF99ProState } from "@openmouse/keyboard-protocol/aula";
+ import type { AulaHfdKeyboardState } from "@openmouse/keyboard-protocol/aula";
++import type { AulaS75ProKeyboardState } from "./aula-s75pro/hid.ts";
+ 
+ import type { M484Configuration, M484Identification } from "../redragon/index.ts";
+ 
+@@ -305,4 +306,6 @@ export interface KeyboardStatus {
+   aulaF99Pro?: AulaF99ProState | null;
+   /** AULA / SONiX HFD magnetic keyboard state (MINI60HE MAX). */
+   aulaHfd?: AulaHfdKeyboardState | null;
++  /** AULA S75 Pro state (SONiX "04" family, USB-C or 2.4 GHz receiver). */
++  aulaS75Pro?: AulaS75ProKeyboardState | null;
+ }
+diff --git a/src/drivers/registry.test.ts b/src/drivers/registry.test.ts
+index 9fd997e..b812887 100644
+--- a/src/drivers/registry.test.ts
++++ b/src/drivers/registry.test.ts
+@@ -12,6 +12,7 @@ import { AtkKeyboardHidClient } from "./atk/hid.ts";
+ import { AulaKeyboardHidClient } from "./aula/hid.ts";
+ import { AulaF99ProHidClient } from "./aula/hid.ts";
+ import { AulaHfdKeyboardHidClient } from "./aula/hid.ts";
++import { AulaS75ProHidClient } from "./aula-s75pro/hid.ts";
+ import { HoltekKeyboardHidClient } from "./holtek/hid.ts";
+ import { ViaHidClient } from "./via/hid.ts";
+ import { DEVICE_DRIVERS, clientSupportScore, createSupportedClient, deviceBrand } from "./registry.ts";
+@@ -21,6 +22,7 @@ import {
+   AULA_HID_FILTERS,
+   AULA_F99_PRO_HID_FILTERS,
+   AULA_HFD_HID_FILTERS,
++  AULA_S75_PRO_HID_FILTERS,
+   MCHOSE_HID_FILTERS,
+   REDRAGON_HID_FILTERS,
+   GLORIOUS_HID_FILTERS,
+@@ -101,7 +103,7 @@ const LOGITECH_RECEIVER_DEVICE = (): HIDDevice =>
+ test("DEVICE_DRIVERS lists one branded entry per supported protocol", () => {
+   assert.deepEqual(
+     DEVICE_DRIVERS.map((driver) => driver.brand),
+-    ["Kochi", "Wooting", "Wuque Studio", "Razer", "Logitech", "SteelSeries", "Keychron", "Arbiter Studio", "ATK", "MCHOSE", "Redragon", "Attack Shark", "AULA", "AULA", "AULA", "Cosmic Byte", "Glorious", "VIA"],
++    ["Kochi", "Wooting", "Wuque Studio", "Razer", "Logitech", "SteelSeries", "Keychron", "Arbiter Studio", "ATK", "MCHOSE", "Redragon", "Attack Shark", "AULA", "AULA", "AULA", "AULA", "Cosmic Byte", "Glorious", "VIA"],
+   );
+ });
+ 
+@@ -167,6 +169,22 @@ test("an AULA MINI60HE MAX (HFD) routes to AulaHfdKeyboardHidClient over USB and
+   assert.equal(AULA_HFD_HID_FILTERS.length, 2);
+ });
+ 
++test("an AULA S75 Pro routes to AulaS75ProHidClient over USB-C and 2.4 GHz receiver", () => {
++  const usb = fakeDevice({ vendorId: 0x0c45, productId: 0x800a, collections: [collection(0xff13, 0x0001), collection(0xff68, 0x0061)] });
++  assert.ok(createSupportedClient(usb) instanceof AulaS75ProHidClient);
++  assert.equal(deviceBrand(createSupportedClient(usb)!), "AULA");
++
++  const receiver = fakeDevice({ vendorId: 0x05ac, productId: 0x024f, collections: [collection(0xff60, 0x0061)] });
++  assert.ok(createSupportedClient(receiver) instanceof AulaS75ProHidClient);
++
++  const altReceiver = fakeDevice({ vendorId: 0x0c45, productId: 0xfefe, collections: [collection(0xff60, 0x0061)] });
++  assert.ok(createSupportedClient(altReceiver) instanceof AulaS75ProHidClient);
++
++  // Same USB ids without the S75 Pro collection must not be claimed.
++  assert.equal(createSupportedClient(fakeDevice({ vendorId: 0x0c45, productId: 0x800a, collections: [collection(0x0001, 0x0006)] })), null);
++  assert.equal(AULA_S75_PRO_HID_FILTERS.length, 4);
++});
++
+ test("createSupportedClient returns the matching driver client", () => {
+   assert.ok(createSupportedClient(WOOTING_DEVICE()) instanceof WootingHidClient);
+   assert.ok(createSupportedClient(WUQUE_DEVICE()) instanceof WuqueHidClient);
+@@ -298,6 +316,7 @@ test("SUPPORTED_HID_FILTERS concatenates the vendor filter sets with no duplicat
+     ...AULA_HID_FILTERS,
+     ...AULA_F99_PRO_HID_FILTERS,
+     ...AULA_HFD_HID_FILTERS,
++    ...AULA_S75_PRO_HID_FILTERS,
+     ...GLORIOUS_HID_FILTERS,
+     ...HOLTEK_HID_FILTERS,
+     ...REDRAGON_HID_FILTERS,
+diff --git a/src/drivers/registry.ts b/src/drivers/registry.ts
+index 3037a78..736a219 100644
+--- a/src/drivers/registry.ts
++++ b/src/drivers/registry.ts
+@@ -15,6 +15,7 @@ import { AttackSharkK85KeyboardHidClient } from "./attackshark/k85-hid.ts";
+ import { AulaKeyboardHidClient } from "./aula/hid.ts";
+ import { AulaF99ProHidClient } from "./aula/hid.ts";
+ import { AulaHfdKeyboardHidClient } from "./aula/hid.ts";
++import { AulaS75ProHidClient } from "./aula-s75pro/hid.ts";
+ import { HoltekKeyboardHidClient } from "./holtek/hid.ts";
+ 
+ import { RedragonM484HidClient } from "./redragon/hid.ts";
+@@ -36,6 +37,7 @@ export type SupportedClient =
+   | AulaKeyboardHidClient
+   | AulaF99ProHidClient
+   | AulaHfdKeyboardHidClient
++  | AulaS75ProHidClient
+   | GloriousKeyboardHidClient
+   | HoltekKeyboardHidClient
+   | ViaHidClient;
+@@ -70,6 +72,7 @@ export const DEVICE_DRIVERS: readonly DeviceDriver[] = [
+   { brand: "AULA", supports: (device) => AulaKeyboardHidClient.isSupported(device), create: (device) => new AulaKeyboardHidClient(device), score: () => 6 },
+   { brand: "AULA", supports: (device) => AulaF99ProHidClient.isSupported(device), create: (device) => new AulaF99ProHidClient(device), score: () => 6 },
+   { brand: "AULA", supports: (device) => AulaHfdKeyboardHidClient.isSupported(device), create: (device) => new AulaHfdKeyboardHidClient(device), score: () => 6 },
++  { brand: "AULA", supports: (device) => AulaS75ProHidClient.isSupported(device), create: (device) => new AulaS75ProHidClient(device), score: () => 6 },
+   { brand: "Cosmic Byte", supports: (device) => HoltekKeyboardHidClient.isSupported(device), create: (device) => new HoltekKeyboardHidClient(device), score: () => 6 },
+   // Ahead of VIA: the GMMK Eternal's stock firmware uses QMK's raw HID page.
+   { brand: "Glorious", supports: (device) => GloriousKeyboardHidClient.isSupported(device), create: (device) => new GloriousKeyboardHidClient(device), score: () => 6 },
+diff --git a/src/drivers/vendors.ts b/src/drivers/vendors.ts
+index 8aa50b3..a926da6 100644
+--- a/src/drivers/vendors.ts
++++ b/src/drivers/vendors.ts
+@@ -77,6 +77,10 @@ import {
+   AULA_HFD_PRODUCTS,
+   AULA_HFD_VENDOR_ID,
+ } from "@openmouse/keyboard-protocol/aula";
++import {
++  AULA_S75_PRO_PRODUCTS,
++  AULA_S75_PRO_VENDOR_ID,
++} from "@openmouse/keyboard-protocol/aula-s75pro";
+ import {
+   HOLTEK_CONFIG_USAGE,
+   HOLTEK_CONFIG_USAGE_PAGE,
+@@ -98,6 +102,7 @@ export const VENDOR_ID = {
+   mchose: MCHOSE_KEYBOARD_VENDOR_ID,
+   aula: AULA_VENDOR_ID,
+   aulaHfd: AULA_HFD_VENDOR_ID,
++  aulaS75Pro: AULA_S75_PRO_VENDOR_ID,
+   holtek: HOLTEK_VENDOR_ID,
+ } as const;
+ 
+@@ -262,6 +267,22 @@ export const AULA_HFD_HID_FILTERS: HIDDeviceFilter[] = AULA_HFD_PRODUCTS.map(({
+   usage,
+ }));
+ 
++/**
++ * AULA S75 Pro (SONiX "04" family): USB-C configuration on 0xFF13:0x0001
++ * (64-byte feature reports), screen bulk collection on 0xFF68:0x0061 of
++ * the same product, and 2.4 GHz receivers (official 0x05AC:0x024F plus the
++ * 0x0C45:0xFEFE revision) on 0xFF60:0x0061 with 32-byte reports.
++ */
++export const AULA_S75_PRO_HID_FILTERS: HIDDeviceFilter[] = [
++  ...AULA_S75_PRO_PRODUCTS.map(({ vendorId, productId, usagePage, usage }) => ({
++    vendorId,
++    productId,
++    usagePage,
++    usage,
++  })),
++  { vendorId: AULA_S75_PRO_VENDOR_ID, productId: 0x800a, usagePage: 0xff68, usage: 0x0061 },
++];
++
+ /**
+  * Glorious boards on stock firmware, by their own ids and settings collection
+  * (the Eternal's is QMK's 0xFF60:0x61 page, so it must be matched by id).
+@@ -307,6 +328,7 @@ export const SUPPORTED_HID_FILTERS: HIDDeviceFilter[] = [
+   ...AULA_HID_FILTERS,
+   ...AULA_F99_PRO_HID_FILTERS,
+   ...AULA_HFD_HID_FILTERS,
++  ...AULA_S75_PRO_HID_FILTERS,
+   ...GLORIOUS_HID_FILTERS,
+   ...HOLTEK_HID_FILTERS,
+   ...REDRAGON_HID_FILTERS,
+diff --git a/src/index.ts b/src/index.ts
+index a91a459..c0d849b 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -13,4 +13,5 @@ export * as via from "./via/index.js";
+ export * as attackshark from "./attackshark/index.js";
+ export * as aula from "./aula/index.js";
+ export * as aulaHfd from "./aula/index.js";
++export * as aulaS75Pro from "./aula-s75pro/index.js";
+ export * as holtek from "./holtek/index.js";
+diff --git a/tsconfig.json b/tsconfig.json
+index 31f8047..4e7f236 100644
+--- a/tsconfig.json
++++ b/tsconfig.json
+@@ -59,6 +59,12 @@
+       "@openmouse/keyboard-protocol/aula-hfd": [
+         "./src/aula/index.ts"
+       ],
++      "@openmouse/keyboard-protocol/aula-s75pro": [
++        "./src/aula-s75pro/index.ts"
++      ],
++      "@openmouse/keyboard-protocol/aula": [
++        "./src/aula/index.ts"
++      ],
+       "@openmouse/keyboard-protocol/mchose": [
+         "./src/mchose/index.ts"
+       ],

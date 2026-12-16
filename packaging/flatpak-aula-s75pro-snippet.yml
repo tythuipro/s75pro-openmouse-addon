@@ -1,0 +1,15 @@
+# AULA S75 Pro support snippet for the OpenMouse Desktop Flatpak manifest.
+#
+# Merge `finish-args` into the app manifest. `--device=all` is the existing
+# OpenMouse Desktop permission and already exposes hidraw nodes; the udev
+# rules in this directory (99-aula-s75-pro.rules) grant the seat user access
+# on the host so the Flatpak can open the S75 Pro collections without root.
+# There is no standalone `--filesystem`/`--socket` hidraw permission in
+# Flatpak; do not add `--device=hidraw` (not a valid device class).
+#
+# Also install 99-aula-s75-pro.rules on the host:
+#   sudo install -m 644 99-aula-s75-pro.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# finish-args:
+#   - --device=all
