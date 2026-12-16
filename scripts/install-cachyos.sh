@@ -18,6 +18,9 @@ KB_SHA="53c81135c3bf32118dfa739b72ca94e7d0987d1c"
 DESKTOP_SHA="f6f2acd92d2f1f1b7c565a76edf3dc8479dbd088"
 KB_URL="https://github.com/OpenMouse-Project/keyboard-protocol.git"
 DESKTOP_URL="https://github.com/OpenMouse-Project/Desktop.git"
+MP_DIR="${WORK}/mouse-protocol"
+MP_SHA="6c8196dedfa5a3ee5a280832bd87f9f74378f29f"
+MP_URL="https://github.com/OpenMouse-Project/mouse-protocol.git"
 
 step() { printf '\n== %s ==\n' "$1"; }
 die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
@@ -80,6 +83,7 @@ clone_pinned() {
 
 step "Cloning pinned bases into ${WORK}"
 clone_pinned "${KB_URL}" "${KB_DIR}" "${KB_SHA}" "${ADDON_DIR}/patches/keyboard-protocol.patch"
+clone_pinned "${MP_URL}" "${MP_DIR}" "${MP_SHA}" "${ADDON_DIR}/patches/mouse-protocol.patch"
 clone_pinned "${DESKTOP_URL}" "${DESKTOP_DIR}" "${DESKTOP_SHA}" "${ADDON_DIR}/patches/desktop.patch"
 
 # --- 5. JS checks --------------------------------------------------------------

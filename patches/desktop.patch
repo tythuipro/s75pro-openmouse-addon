@@ -43921,6 +43921,52 @@ KCIbr#gEavA#aFTb
 literal 0
 HcmV?d00001
 
+diff --git a/gpui/js/controls.ts b/gpui/js/controls.ts
+index 5248851..d70d317 100644
+--- a/gpui/js/controls.ts
++++ b/gpui/js/controls.ts
+@@ -375,7 +375,9 @@ function advanced(s: any, brand: string): Section[] {
+     out.push({ title: "Finalmouse", controls: fmControls });
+   }
+ 
+-  if (s.sensorMode != null || s.performanceDuration != null || s.dpiLedMode != null) {
++  // F1/X1 Ultimate ATK mice get their DPI light in the ATK section below
++  // (with brightness/speed); other drivers keep this shared control.
++  if ((s.sensorMode != null || s.performanceDuration != null || s.dpiLedMode != null) && s.atkSensorMode == null) {
+     const c: Control[] = [];
+     if (s.dpiLedMode != null) {
+       const modes: number[] = s.ui?.dpiLighting?.modes ?? [0, 1, 2];
+@@ -418,6 +420,7 @@ function advanced(s: any, brand: string): Section[] {
+     const r = s.atkReceiver;
+     dongle.push({ id: "dongle.info.state", label: "Receiver", kind: "info", current: r.online ? "Connected" : "Not connected" });
+     if (r.rfId) dongle.push({ id: "dongle.info.rf", label: "Receiver ID", kind: "info", current: String(r.rfId) });
++    if (r.firmware) dongle.push({ id: "dongle.info.fw", label: "Receiver firmware", kind: "info", current: String(r.firmware) });
+     if (r.pairingSecondsRemaining) dongle.push({ id: "dongle.info.pairing", label: "Pairing", kind: "info", current: `Open for ${r.pairingSecondsRemaining} s` });
+   }
+   if (dongle.length) out.push({ title: "Dongle", controls: dongle });
+@@ -642,6 +645,12 @@ export function extras(s: any): Section[] {
+     atk.push({ id: "atk.sensorMode", label: "Sensor mode", kind: "choice", options: modeOptions, current: s.atkSensorMode });
+   }
+   if (s.atkAntiMistouchMs != null) atk.push({ id: "atk.antiMistouch", label: "Anti-mistouch", description: "Ignored-click window in ms; 0 is off.", kind: "number", min: 0, max: 2550, step: 10, current: s.atkAntiMistouchMs });
++  if (s.dpiLedMode != null && s.atkSensorMode != null) {
++    const levelLabels = ["Low", "Medium", "High"];
++    atk.push({ id: "atk.dpiLedMode", label: "DPI light effect", kind: "choice", options: [{ value: 0, label: "Off" }, { value: 1, label: "Steady" }, { value: 2, label: "Breathing" }], current: s.dpiLedMode });
++    if (typeof s.dpiLedBrightness === "number") atk.push({ id: "atk.dpiLedBrightness", label: "DPI light brightness", kind: "choice", options: levelLabels.map((label, value) => ({ value, label })), current: s.dpiLedBrightness });
++    if (typeof s.dpiLedSpeed === "number") atk.push({ id: "atk.dpiLedSpeed", label: "DPI light speed", kind: "choice", options: levelLabels.map((label, value) => ({ value, label })), current: s.dpiLedSpeed });
++  }
+   if (typeof s.atkProfileCount === "number" && s.atkProfileCount > 1 && typeof s.activeProfile === "number") {
+     atk.push({ id: "atk.profile", label: "Active profile", kind: "choice", options: Array.from({ length: s.atkProfileCount }, (_, i) => ({ value: i + 1, label: `Profile ${i + 1}` })), current: s.activeProfile });
+   }
+@@ -1142,6 +1151,9 @@ export async function writeControl(info: HidInterfaceInfo, status: any, id: stri
+     case "slx.ledBrightness": await callClientMethod(info, "setLedBrightness", Number(value)); status.finalmouseLedBrightness = Number(value); return;
+     case "atk.sensorMode": await callClientMethod(info, "setAtkSensorMode", Number(value)); status.atkSensorMode = Number(value); return;
+     case "atk.antiMistouch": await callClientMethod(info, "setAntiMistouchMs", Number(value)); status.atkAntiMistouchMs = Number(value); return;
++    case "atk.dpiLedMode": await callClientMethod(info, "setDpiLighting", Number(value), status.dpiLedBrightness ?? 1, status.dpiLedSpeed ?? 1); status.dpiLedMode = Number(value); return;
++    case "atk.dpiLedBrightness": await callClientMethod(info, "setDpiLighting", status.dpiLedMode ?? 0, Number(value), status.dpiLedSpeed ?? 1); status.dpiLedBrightness = Number(value); return;
++    case "atk.dpiLedSpeed": await callClientMethod(info, "setDpiLighting", status.dpiLedMode ?? 0, status.dpiLedBrightness ?? 1, Number(value)); status.dpiLedSpeed = Number(value); return;
+     case "atk.profile": await callClientMethod(info, "setR1ActiveProfile", Number(value)); status.activeProfile = Number(value); return;
+     case "incott.fireTimes": case "incott.fireInterval": {
+       const times = id === "incott.fireTimes" ? Number(value) : status.incottFireKeyTimes ?? 1;
 diff --git a/gpui/js/keyboard-aula-s75pro.ts b/gpui/js/keyboard-aula-s75pro.ts
 new file mode 100644
 index 0000000..8da7120
@@ -44699,6 +44745,51 @@ index bfd5efe..f57c482 100644
    if (isAulaKeyboardControl(action)) {
      return withKeyboard(info, async (client, brand) => {
        if (brand !== "AULA") throw new Error("This control requires an AULA keyboard.");
+diff --git a/gpui/js/macros.ts b/gpui/js/macros.ts
+index 48c3b0d..8ff64f9 100644
+--- a/gpui/js/macros.ts
++++ b/gpui/js/macros.ts
+@@ -135,7 +135,7 @@ export const nameOf = (usage: number): string => {
+ 
+ interface Brand {
+   method: string;
+-  panel: () => MacroPanel;
++  panel: (status?: any) => MacroPanel;
+   read?: (info: HidInterfaceInfo, slot: number) => Promise<MacroStep[]>;
+   write: (info: HidInterfaceInfo, slot: number, button: number, steps: MacroStep[]) => Promise<unknown>;
+ }
+@@ -173,9 +173,11 @@ const BRANDS: Record<string, Brand> = {
+   },
+   AtkHidClient: {
+     method: "setR1ButtonMacro",
+-    panel: () => ({
++    panel: (status?: any) => ({
+       slots: numbered(12, "Macro"),
+-      buttons: (ATK_R1_BUTTONS as readonly { label: string }[]).map((b, value) => ({ value, label: b.label })),
++      buttons: Array.isArray(status?.atkButtonMappings) && status.atkButtonMappings.length
++        ? status.atkButtonMappings.map((b: any, value: number) => ({ value, label: b.name }))
++        : (ATK_R1_BUTTONS as readonly { label: string }[]).map((b, value) => ({ value, label: b.label })),
+       maxSteps: 70, modifiers: false, mouse: true, readable: true, warning: null,
+       note: "Saving stores the macro and puts it on the chosen button, to run once. Gaps shorter than 20 ms become 20 ms.",
+     }),
+@@ -275,7 +277,7 @@ export function macroPanel(status: any): MacroPanel | null {
+     return status.wlmouse?.macroSlots ? BRANDS.WLMouseHidClient!.panel() : null;
+   }
+   const brand = BRANDS[status.driverName];
+-  return brand && (status.methods ?? []).includes(brand.method) ? brand.panel() : null;
++  return brand && (status.methods ?? []).includes(brand.method) ? brand.panel(status) : null;
+ }
+ 
+ function brandOf(status: any): Brand {
+@@ -288,7 +290,7 @@ function brandOf(status: any): Brand {
+ export async function macroOp(info: HidInterfaceInfo, status: any, op: string, args: any): Promise<unknown> {
+   if (status.driverName === "LogitechHidppClient") return logitechMacroOp(info, status, op, args);
+   const brand = brandOf(status);
+-  const panel = brand.panel();
++  const panel = brand.panel(status);
+   const slot = Number(args.slot) || 0;
+   const button = Number(args.button) || 0;
+   if (op === "read") {
 diff --git a/gpui/js/native-hid/device-images.ts b/gpui/js/native-hid/device-images.ts
 index fea35af..f6076a3 100644
 --- a/gpui/js/native-hid/device-images.ts
@@ -45117,19 +45208,20 @@ index 03a3051..8cfa570 100644
      fn each_brand_sits_together() {
          let text = r#"{"version":1,"types":[{"id":"mouse","label":"Mice"}],"devices":[
 diff --git a/package-lock.json b/package-lock.json
-index 0764f99..3e65e7e 100644
+index 0764f99..f542c8d 100644
 --- a/package-lock.json
 +++ b/package-lock.json
-@@ -9,7 +9,7 @@
+@@ -9,14 +9,41 @@
        "version": "1.9.1",
        "license": "AGPL-3.0-or-later",
        "dependencies": {
 -        "@openmouse/keyboard-protocol": "1.23.0",
+-        "@openmouse/protocol": "0.85.1"
 +        "@openmouse/keyboard-protocol": "file:../keyboard-protocol",
-         "@openmouse/protocol": "0.85.1"
++        "@openmouse/protocol": "file:../mouse-protocol"
        },
        "devDependencies": {
-@@ -17,6 +17,19 @@
+         "esbuild": "^0.25.12",
          "typescript": "^5.9.0"
        }
      },
@@ -45146,10 +45238,24 @@ index 0764f99..3e65e7e 100644
 +        "node": ">=20"
 +      }
 +    },
++    "../mouse-protocol": {
++      "name": "@openmouse/protocol",
++      "version": "0.1.0",
++      "license": "AGPL-3.0-or-later",
++      "devDependencies": {
++        "@types/node": "^26.2.0",
++        "semantic-release": "25.0.9",
++        "tsx": "^4.23.11",
++        "typescript": "^5.8.3"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
      "node_modules/@esbuild/aix-ppc64": {
        "version": "0.25.12",
        "resolved": "https://registry.npmjs.org/@esbuild/aix-ppc64/-/aix-ppc64-0.25.12.tgz",
-@@ -460,13 +473,8 @@
+@@ -460,22 +487,12 @@
        }
      },
      "node_modules/@openmouse/keyboard-protocol": {
@@ -45164,20 +45270,33 @@ index 0764f99..3e65e7e 100644
 +      "link": true
      },
      "node_modules/@openmouse/protocol": {
-       "version": "0.85.1",
+-      "version": "0.85.1",
+-      "resolved": "https://registry.npmjs.org/@openmouse/protocol/-/protocol-0.85.1.tgz",
+-      "integrity": "sha512-V5j4xDqZeFYxiWG/rMhQ6wl2NNd984pV//9Z6AtpE76pIeWfv9pwV0S3+hfr0aVzYygu5or05+MqO0aUb7YRzQ==",
+-      "license": "AGPL-3.0-or-later",
+-      "engines": {
+-        "node": ">=20"
+-      }
++      "resolved": "../mouse-protocol",
++      "link": true
+     },
+     "node_modules/esbuild": {
+       "version": "0.25.12",
 diff --git a/package.json b/package.json
-index a017e68..a198154 100644
+index a017e68..7a3436d 100644
 --- a/package.json
 +++ b/package.json
-@@ -6,7 +6,7 @@
+@@ -6,8 +6,8 @@
    "type": "module",
    "description": "Build tooling for the native GPUI app: gpui/build.rs bundles the protocol drivers with esbuild.",
    "dependencies": {
 -    "@openmouse/keyboard-protocol": "1.23.0",
+-    "@openmouse/protocol": "0.85.1"
 +    "@openmouse/keyboard-protocol": "file:../keyboard-protocol",
-     "@openmouse/protocol": "0.85.1"
++    "@openmouse/protocol": "file:../mouse-protocol"
    },
    "devDependencies": {
+     "esbuild": "^0.25.12",
 diff --git a/packaging/99-aula-s75-pro.rules b/packaging/99-aula-s75-pro.rules
 new file mode 100644
 index 0000000..50110aa
