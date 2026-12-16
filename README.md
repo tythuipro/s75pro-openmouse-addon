@@ -17,6 +17,7 @@ Adds AULA S75 Pro keyboard support to OpenMouse Desktop on Linux (CachyOS), base
 | `docs/PROTOCOL_S75_PRO.md` | Byte-level protocol spec with evidence labels |
 | `BASES.md` | Pinned upstream base commits the patches apply to |
 | `flatpak/README.md` | Flatpak build route details |
+| `LINUX_AGENT_GUIDE.md` | Step-by-step guide for an agent on the CachyOS machine: probe → locate manifest → apply patches → Flatpak build → verify → commit fixes back |
 
 Screenshots from the Windows session are intentionally excluded.
 
